@@ -1,0 +1,572 @@
+;;; ==========================================================================
+;;; [EJ_KR] 전기관로 제원 관리 및 단면 자동 작도 시스템
+;;; 지원 환경: AutoCAD Map 3D 2000 이상
+;;;
+;;; [명령어 가이드]
+;;; 1. EJ (EJ Entry) : 전기관로 제원 입력, 단면(사각테두리+원+해치) 작도 및 OD 저장
+;;;    - 3단 x 10열 격자에서 원하는 칸 클릭 -> 관경(mm) 입력 및 공수(해치) 체크
+;;;    - 배열에 따른 보정값(가로X세로) 및 공수수 자동 계산
+;;;    - 인출선(시작점, 꺽임점) 및 단면 위치 지정 후 자동 작도
+;;; ==========================================================================
+
+(vl-load-com)
+
+;; XData 애플리케이션 등록
+(if (not (tblsearch "APPID" "EJ_LINK")) (regapp "EJ_LINK"))
+
+;; --- 전역 변수: 마지막 입력값 저장 ---
+(if (not *ej:settings*)
+  (setq *ej:settings*
+    (list
+      '("sulchi"  . "2026")
+      '("mat_idx" . "0")      ; 0:ELP, 1:PE, 2:SP, 3:HP, 4:PVC
+      '("simdo"   . "")       ; 심도 (예: 0.7)
+      '("txt_ht"  . "1.0")
+      '("txt_st"  . "ghs")
+    )
+  )
+)
+
+;; --- 3단 x 10열 빈 격자 생성 헬퍼 ---
+;; 각 셀은 (관경 . 해치여부) 형태, 빈 칸은 (0 . nil)
+(defun ej:make_empty_grid (/ r c row grid)
+  (setq grid nil r 0)
+  (repeat 3
+    (setq row nil c 0)
+    (repeat 10
+      (setq row (append row (list (cons 0 nil))))
+      (setq c (1+ c))
+    )
+    (setq grid (append grid (list row)))
+    (setq r (1+ r))
+  )
+  grid
+)
+
+;; --- 설정값 가져오기/저장 헬퍼 ---
+(defun ej:get_setting (key / val)
+  (setq val (if *ej:settings* (cdr (assoc key *ej:settings*)) nil))
+  (cond
+    ((and val (/= val "")) val)
+    ((= key "sulchi") "2026")
+    ((= key "mat_idx") "0")
+    ((= key "txt_ht") "1.0")
+    ((= key "txt_st") "ghs")
+    (t "")
+  )
+)
+
+(defun ej:set_setting (key val / pair)
+  (if (setq pair (assoc key *ej:settings*))
+    (setq *ej:settings* (subst (cons key val) pair *ej:settings*))
+    (setq *ej:settings* (cons (cons key val) *ej:settings*))
+  )
+)
+
+;; --- Object Data 테이블 확인 및 생성 ---
+(defun ej:check_table (/ tableName tableDef)
+  (setq tableName "EJ_DATA")
+  (if (and ade_odtablelist (null (member (strcase tableName) (mapcar 'strcase (ade_odtablelist)))))
+    (progn
+      (princ (strcat "\n[" tableName "] Object Data 테이블을 생성 중..."))
+      (setq tableDef
+        (list
+          (cons "TableName" tableName)
+          (cons "TableDesc" "전기관로 데이터")
+          (cons "Columns"
+            (list
+              (list (cons "ColName" "YEAR")   (cons "ColDesc" "매설년도") (cons "ColType" "Character") (cons "DefaultVal" ""))
+              (list (cons "ColName" "MAT")    (cons "ColDesc" "관종")     (cons "ColType" "Character") (cons "DefaultVal" ""))
+              (list (cons "ColName" "PIPE")   (cons "ColDesc" "관경배열") (cons "ColType" "Character") (cons "DefaultVal" ""))
+              (list (cons "ColName" "CORR")   (cons "ColDesc" "보정값")   (cons "ColType" "Character") (cons "DefaultVal" ""))
+              (list (cons "ColName" "DEPTH")  (cons "ColDesc" "심도")     (cons "ColType" "Character") (cons "DefaultVal" ""))
+              (list (cons "ColName" "LEN")    (cons "ColDesc" "연장")     (cons "ColType" "Real")      (cons "DefaultVal" 0.0))
+              (list (cons "ColName" "SPEC")   (cons "ColDesc" "전체제원") (cons "ColType" "Character") (cons "DefaultVal" ""))
+            )
+          )
+        )
+      )
+      (if (ade_oddefinetab tableDef) (princ "\n테이블 생성 완료.") (princ "\n테이블 생성 실패."))
+    )
+  )
+  t
+)
+
+;; --- 폴리라인 연장 계산 ---
+(defun ej:pl_dist (na / n a lst totallen stflag spt ept)
+  (setq n 0 totallen 0.0 stflag "0" lst (entget na))
+  (repeat (length lst)
+    (setq a (nth n lst))
+    (if (equal 10 (car a))
+      (if (= stflag "0")
+        (progn (setq spt (cdr a)) (setq stflag "1"))
+        (progn (setq ept (cdr a)) (setq totallen (+ totallen (distance spt ept))) (setq spt ept))
+      )
+    )
+    (setq n (1+ n))
+  )
+  totallen
+)
+
+;; --- 관종 및 관경별 보정값 테이블 ---
+;; ELP/PE의 150mm는 사용자 요청에 따라 0.20 적용
+(defun ej:get_corr_val (mat dia / tbl)
+  (cond
+    ((or (= mat "ELP") (= mat "PE"))
+      (setq tbl '((30 . 0.04) (50 . 0.07) (75 . 0.10) (100 . 0.13) (125 . 0.16) (150 . 0.20) (175 . 0.23) (200 . 0.26)))
+    )
+    ((= mat "SP")
+      (setq tbl '((30 . 0.04) (50 . 0.06) (75 . 0.09) (100 . 0.107) (125 . 0.132) (150 . 0.157) (175 . 0.183) (200 . 0.207) (250 . 0.260) (300 . 0.310)))
+    )
+    ((= mat "HP")
+      (setq tbl '((150 . 0.202) (200 . 0.254) (250 . 0.306) (300 . 0.360) (350 . 0.414)))
+    )
+    ((= mat "PVC")
+      (setq tbl '((100 . 0.11) (175 . 0.20) (200 . 0.23)))
+    )
+    (t (setq tbl nil))
+  )
+  (if (assoc dia tbl) (cdr (assoc dia tbl)) (/ dia 1000.0))
+)
+
+;; --- 리스트 n번째 요소 교체 ---
+(defun ej:replace_nth (n val lst / i res)
+  (setq i 0 res nil)
+  (foreach item lst
+    (setq res (append res (list (if (= i n) val item))))
+    (setq i (1+ i))
+  )
+  res
+)
+
+;; --- 배열(3단 x 10열) 기반 보정값(가로 X 세로) 및 관경/공수 요약 계산 ---
+(defun ej:calc_layout (grid_rows mat / gap row clean_row non_empty_rows w_list h_list tot_w tot_h
+                                       dia_counts p d is_h pair cur_cnt cur_h
+                                       main_str sub_str sorted_dias)
+  (setq gap 0.1)
+  (setq non_empty_rows nil w_list nil h_list nil dia_counts nil)
+
+  (foreach row grid_rows
+    (setq clean_row (vl-remove-if '(lambda (p) (= (car p) 0)) row))
+    (if clean_row
+      (progn
+        (setq non_empty_rows (append non_empty_rows (list clean_row)))
+        (setq w_list
+          (append w_list
+            (list (+ (apply '+ (mapcar '(lambda (p) (ej:get_corr_val mat (car p))) clean_row))
+                     (* gap (1- (length clean_row)))))
+          )
+        )
+        (setq h_list
+          (append h_list
+            (list (apply 'max (mapcar '(lambda (p) (ej:get_corr_val mat (car p))) clean_row)))
+          )
+        )
+        ;; 관경별 (전체개수 . 공수(해치)개수) 집계
+        (foreach p clean_row
+          (setq d (car p) is_h (cdr p))
+          (if (setq pair (assoc d dia_counts))
+            (progn
+              (setq cur_cnt (cadr pair) cur_h (cddr pair))
+              (setq dia_counts
+                (subst (cons d (cons (1+ cur_cnt) (if is_h (1+ cur_h) cur_h))) pair dia_counts)
+              )
+            )
+            (setq dia_counts (cons (cons d (cons 1 (if is_h 1 0))) dia_counts))
+          )
+        )
+      )
+    )
+  )
+
+  (if non_empty_rows
+    (progn
+      (setq tot_w (apply 'max w_list))
+      (setq tot_h (+ (apply '+ h_list) (* gap (1- (length non_empty_rows)))))
+      (setq sorted_dias (vl-sort dia_counts '(lambda (a b) (> (car a) (car b)))))
+      (setq main_str
+        (strcat "%%c" (itoa (caar sorted_dias))
+                "X" (itoa (cadar sorted_dias))
+                "(" (itoa (cddar sorted_dias)) ")")
+      )
+      (setq sub_str "")
+      (if (> (length sorted_dias) 1)
+        (foreach item (cdr sorted_dias)
+          (setq sub_str
+            (strcat sub_str (if (= sub_str "") "" " ")
+                    "%%c" (itoa (car item))
+                    "X" (itoa (cadr item))
+                    "(" (itoa (cddr item)) ")")
+          )
+        )
+      )
+      (list tot_w tot_h main_str sub_str non_empty_rows)
+    )
+    (list 0.0 0.0 "" "" nil)
+  )
+)
+
+;; --- DCL 3x10 격자 및 미리보기 갱신 ---
+(defun ej:update_grid_ui (/ r c key cell dia is_h mat res)
+  (setq r 0)
+  (repeat 3
+    (setq c 0)
+    (repeat 10
+      (setq key (strcat "g_" (itoa r) "_" (itoa c)))
+      (setq cell (nth c (nth r *ej:grid*)))
+      (setq dia (car cell) is_h (cdr cell))
+      (set_tile key (if (= dia 0) "." (strcat (itoa dia) (if is_h "*" ""))))
+      (setq c (1+ c))
+    )
+    (setq r (1+ r))
+  )
+  (setq mat (nth (atoi (get_tile "mat_list")) '("ELP" "PE" "SP" "HP" "PVC")))
+  (setq res (ej:calc_layout *ej:grid* mat))
+  (if (> (car res) 0.0)
+    (set_tile "preview_txt"
+      (strcat (caddr res)
+              (if (/= (cadddr res) "") (strcat " + " (cadddr res)) "")
+              "  |  보정: " (rtos (car res) 2 2) "X" (rtos (cadr res) 2 2))
+    )
+    (set_tile "preview_txt" "각 칸을 클릭하여 관경과 공수(해치)를 입력하세요")
+  )
+)
+
+;; --- 셀 클릭 시 관경 및 공수 입력 팝업 ---
+(defun ej:edit_cell (r c / cell cur_dia cur_h sub_dcl sub_res new_dia new_h row_lst)
+  (setq cell (nth c (nth r *ej:grid*)))
+  (setq cur_dia (car cell) cur_h (cdr cell))
+
+  (if (new_dialog "ej_cell_dlg" *ej:dcl_id*)
+    (progn
+      (set_tile "cell_dia" (if (> cur_dia 0) (itoa cur_dia) ""))
+      (set_tile "cell_hatch" (if cur_h "1" "0"))
+      (mode_tile "cell_dia" 2)
+      (action_tile "btn_del" "(setq new_dia 0 new_h nil)(done_dialog 2)")
+      (action_tile "accept"
+        "(setq new_dia (atoi (get_tile \"cell_dia\")) new_h (= (get_tile \"cell_hatch\") \"1\"))(done_dialog 1)"
+      )
+      (setq sub_res (start_dialog))
+      (if (or (= sub_res 1) (= sub_res 2))
+        (progn
+          (if (<= new_dia 0) (setq new_dia 0 new_h nil))
+          (setq row_lst (ej:replace_nth c (cons new_dia new_h) (nth r *ej:grid*)))
+          (setq *ej:grid* (ej:replace_nth r row_lst *ej:grid*))
+          (ej:update_grid_ui)
+        )
+      )
+    )
+  )
+)
+
+;; --- 단면(사각테두리 + 원 + 선택된 관 해치) 작도 함수 ---
+;; 가로 칸 크기(slot_size)는 전체 최대 관경 기준, 각 단의 높이는 해당 단의 최대 관경 기준
+(defun ej:draw_section (base_pt grid_rows / bx by max_dia max_r max_c r c cell dia is_h slot_size
+                                           row_heights row_max draw_w draw_h cur_y row_h p1 p2 p3 p4 cx cy rad)
+  (setq bx (car base_pt) by (cadr base_pt))
+  (setq max_dia 0 max_r 0 max_c 0 r 0)
+  (foreach row grid_rows
+    (setq c 0)
+    (foreach cell row
+      (setq dia (car cell))
+      (if (> dia 0)
+        (progn
+          (if (> dia max_dia) (setq max_dia dia))
+          (if (> r max_r) (setq max_r r))
+          (if (> c max_c) (setq max_c c))
+        )
+      )
+      (setq c (1+ c))
+    )
+    (setq r (1+ r))
+  )
+
+  (setq slot_size (/ max_dia 100.0))
+  (setq draw_w (* (1+ max_c) slot_size))
+
+  ;; 각 단(0 ~ max_r)의 높이 계산: 해당 단에 관이 있으면 최대 관경/100, 빈 단이면 slot_size
+  (setq row_heights nil draw_h 0.0 r 0)
+  (while (<= r max_r)
+    (setq row_max 0)
+    (foreach cell (nth r grid_rows)
+      (if (> (car cell) row_max) (setq row_max (car cell)))
+    )
+    (setq row_h (if (> row_max 0) (/ row_max 100.0) slot_size))
+    (setq row_heights (append row_heights (list row_h)))
+    (setq draw_h (+ draw_h row_h))
+    (setq r (1+ r))
+  )
+
+  (setq p1 (list bx by)
+        p2 (list (+ bx draw_w) by)
+        p3 (list (+ bx draw_w) (+ by draw_h))
+        p4 (list bx (+ by draw_h)))
+
+  ;; 외곽 사각 테두리
+  (entmake (list (cons 0 "LWPOLYLINE") (cons 100 "AcDbEntity") (cons 100 "AcDbPolyline")
+                 (cons 90 4) (cons 70 1)
+                 (cons 10 p1) (cons 10 p2) (cons 10 p3) (cons 10 p4)))
+
+  ;; 사용자가 선택한 (행, 열) 위치에 원 및 해치 작도
+  (setq cur_y by r 0)
+  (while (<= r max_r)
+    (setq row_h (nth r row_heights))
+    (setq c 0)
+    (foreach cell (nth r grid_rows)
+      (setq dia (car cell) is_h (cdr cell))
+      (if (> dia 0)
+        (progn
+          (setq cx (+ bx (* c slot_size) (/ slot_size 2.0)))
+          (setq cy (+ cur_y (/ row_h 2.0)))
+          (setq rad (/ (/ dia 100.0) 2.0))
+          (entmake (list (cons 0 "CIRCLE")
+                         (cons 10 (list cx cy 0.0))
+                         (cons 40 rad)))
+          (if is_h
+            (entmake
+              (list
+                (cons 0 "HATCH")
+                (cons 100 "AcDbEntity")
+                (cons 100 "AcDbHatch")
+                (cons 10 (list 0.0 0.0 0.0))
+                (cons 210 (list 0.0 0.0 1.0))
+                (cons 2 "SOLID")
+                (cons 70 1)
+                (cons 71 0)
+                (cons 91 1)
+                (cons 92 1)
+                (cons 93 1)
+                (cons 72 2)
+                (cons 10 (list cx cy 0.0))
+                (cons 40 rad)
+                (cons 50 0.0)
+                (cons 51 (* 2.0 pi))
+                (cons 73 1)
+                (cons 97 0)
+                (cons 75 0)
+                (cons 76 1)
+                (cons 98 1)
+                (cons 10 (list cx cy 0.0))
+              )
+            )
+          )
+        )
+      )
+      (setq c (1+ c))
+    )
+    (setq cur_y (+ cur_y row_h))
+    (setq r (1+ r))
+  )
+  (list p1 p2 p3 p4)
+)
+
+;; --- 메인 명령어: EJ ---
+(defun c:ej (/ old_layer old_osmode dclpath f dlg_result r c
+               sulchi_val mat_idx mat_txt simdo_val txt_ht_val txt_st_val
+               layout_res tot_w tot_h main_pipe sub_pipe non_empty_rows corr_str
+               targetent selgan gangudist exist_id_qty
+               pt1 pt2 pt3 ang dx tht temp_text_elist text_bounding_box text_width
+               prefix_box prefix_width x_gap jullen x1 y1 txt_pt sub_txt_pt jewon_display
+               leader_ent text_ent sec_pt xdata)
+
+  (setq old_layer (getvar "clayer") old_osmode (getvar "osmode"))
+  (if (null (ej:check_table))
+    (progn (alert "Map Object Data 기능을 사용할 수 없습니다.") (exit))
+  )
+
+  (if (or (not *ej:grid*)
+          (/= (length *ej:grid*) 3)
+          (/= (length (car *ej:grid*)) 10)
+          (not (listp (caar *ej:grid*))))
+    (setq *ej:grid* (ej:make_empty_grid))
+  )
+
+  ;; 동적 DCL 생성 (메인 창 + 셀 입력 서브 창)
+  (setq dclpath (strcat (getenv "TEMP") "\\ej_dlg.dcl"))
+  (setq f (open dclpath "w"))
+  (write-line "ej_cell_dlg : dialog { label = \"관경 및 공수 입력\";" f)
+  (write-line " : row {" f)
+  (write-line "  : edit_box { label = \"관경(mm)\"; key = \"cell_dia\"; edit_width = 10; allow_accept = true; }" f)
+  (write-line "  : toggle { label = \"공수(채움/해치)\"; key = \"cell_hatch\"; }" f)
+  (write-line " }" f)
+  (write-line " : row {" f)
+  (write-line "  : button { label = \"확인\"; key = \"accept\"; is_default = true; }" f)
+  (write-line "  : button { label = \"비우기\"; key = \"btn_del\"; }" f)
+  (write-line "  : button { label = \"취소\"; key = \"cancel\"; is_cancel = true; }" f)
+  (write-line " }" f)
+  (write-line "}" f)
+
+  (write-line "ej_dlg : dialog { label = \"전기관로 제원 입력 및 단면 작도 (EJ)\";" f)
+  (write-line " : row {" f)
+  (write-line "  : edit_box { label = \"매설년도\"; key = \"sulchi\"; edit_width = 10; }" f)
+  (write-line "  : popup_list { label = \"관종\"; key = \"mat_list\"; width = 10; }" f)
+  (write-line "  : edit_box { label = \"심도(m)\"; key = \"simdo\"; edit_width = 8; }" f)
+  (write-line " }" f)
+  (write-line " : boxed_column { label = \"관로 배열 (3단 x 10열 : 칸을 클릭하여 관경 및 공수 입력, * = 해치)\";" f)
+  (foreach r '(2 1 0)
+    (write-line (strcat "  : row { : text { label = \"" (nth r '("1단(하)" "2단(중)" "3단(상)")) "\"; width = 7; }") f)
+    (setq c 0)
+    (repeat 10
+      (write-line (strcat "   : button { key = \"g_" (itoa r) "_" (itoa c) "\"; label = \".\"; width = 6; fixed_width = true; }") f)
+      (setq c (1+ c))
+    )
+    (write-line "  }" f)
+  )
+  (write-line "  : row { : text { key = \"preview_txt\"; width = 55; } : button { label = \"전체초기화\"; key = \"btn_clear\"; width = 10; } }" f)
+  (write-line " }" f)
+  (write-line " : row { : edit_box { label = \"글자 높이\"; key = \"txt_ht\"; } : edit_box { label = \"텍스트 스타일\"; key = \"txt_st\"; edit_width = 15; } }" f)
+  (write-line " : row { : button { label = \"확인\"; key = \"accept\"; is_default = true; } : button { label = \"취소\"; key = \"cancel\"; is_cancel = true; } }" f)
+  (write-line "}" f)
+  (close f)
+
+  (setq *ej:dcl_id* (load_dialog dclpath))
+  (if (not (new_dialog "ej_dlg" *ej:dcl_id*)) (progn (setvar "osmode" old_osmode) (exit)))
+
+  ;; 초기화
+  (set_tile "sulchi" (ej:get_setting "sulchi"))
+  (set_tile "simdo"  (ej:get_setting "simdo"))
+  (set_tile "txt_ht" (ej:get_setting "txt_ht"))
+  (set_tile "txt_st" (ej:get_setting "txt_st"))
+
+  (start_list "mat_list") (mapcar 'add_list '("ELP" "PE" "SP" "HP" "PVC")) (end_list)
+  (set_tile "mat_list" (ej:get_setting "mat_idx"))
+
+  (ej:update_grid_ui)
+
+  ;; 액션 연결
+  (foreach r '(0 1 2)
+    (foreach c '(0 1 2 3 4 5 6 7 8 9)
+      (action_tile (strcat "g_" (itoa r) "_" (itoa c)) (strcat "(ej:edit_cell " (itoa r) " " (itoa c) ")"))
+    )
+  )
+  (action_tile "mat_list" "(ej:update_grid_ui)")
+  (action_tile "btn_clear" "(setq *ej:grid* (ej:make_empty_grid))(ej:update_grid_ui)")
+
+  (action_tile "accept"
+    "(setq sulchi_val (get_tile \"sulchi\") mat_idx (get_tile \"mat_list\") simdo_val (get_tile \"simdo\") txt_ht_val (get_tile \"txt_ht\") txt_st_val (get_tile \"txt_st\"))(done_dialog 1)"
+  )
+
+  (setq dlg_result (start_dialog))
+  (unload_dialog *ej:dcl_id*)
+
+  (if (= dlg_result 1)
+    (progn
+      (ej:set_setting "sulchi" sulchi_val)
+      (ej:set_setting "mat_idx" mat_idx)
+      (ej:set_setting "simdo" simdo_val)
+      (ej:set_setting "txt_ht" txt_ht_val)
+      (ej:set_setting "txt_st" txt_st_val)
+
+      (setq mat_txt (nth (atoi mat_idx) '("ELP" "PE" "SP" "HP" "PVC")))
+      (setq layout_res (ej:calc_layout *ej:grid* mat_txt))
+      (setq tot_w (car layout_res)
+            tot_h (cadr layout_res)
+            main_pipe (caddr layout_res)
+            sub_pipe (cadddr layout_res)
+            non_empty_rows (nth 4 layout_res))
+
+      (if (= tot_w 0.0)
+        (progn (alert "입력된 관로가 없습니다.") (exit))
+      )
+
+      (setq corr_str (strcat (rtos tot_w 2 2) "X" (rtos tot_h 2 2)))
+
+      ;; 대상 선형 선택
+      (setq targetent (entsel "\nEJ >> 대상 전기관로(Polyline)를 선택하세요: "))
+      (if (not targetent) (progn (setvar "clayer" old_layer) (setvar "osmode" old_osmode) (exit)))
+      (setq selgan (car targetent) gangudist (ej:pl_dist selgan))
+
+      ;; 기존 OD 레코드 확인
+      (setq exist_id_qty (if (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist)))
+                           (ade_odrecordqty selgan "EJ_DATA") 0))
+
+      ;; 인출선 시작점 및 꺽임점(방향) 입력
+      (setvar "osmode" 512) (setq pt1 (getpoint "\n지시선 시작점: "))
+      (setvar "osmode" 0)   (setq pt2 (getpoint pt1 "\n지시선 꺽임점(방향): "))
+
+      ;; 꺽임점 방향에 따라 수평 각도 자동 결정 (0.0 또는 pi)
+      (setq dx (- (car pt2) (car pt1)))
+      (setq ang (if (>= dx 0.0) 0.0 pi))
+
+      ;; 제원 문자열 조립 (L연장은 소수점 없이)
+      (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (rtos gangudist 2 0) "/D" simdo_val))
+
+      (setq tht (atof txt_ht_val))
+      (if (<= tht 0.0) (setq tht 1.0))
+      (if (and txt_st_val (/= txt_st_val "")) (setvar "TEXTSTYLE" txt_st_val))
+
+      (setq temp_text_elist (list (cons 1 jewon_display) (cons 40 tht) (cons 7 (getvar "TEXTSTYLE"))))
+      (setq text_bounding_box (textbox temp_text_elist))
+      (setq text_width (abs (- (car (cadr text_bounding_box)) (car (car text_bounding_box)))))
+
+      (setq x_gap (* tht 0.65))
+      (setq jullen (+ x_gap text_width (* tht 0.5)))
+      (setq pt3 (polar pt2 ang jullen))
+      (setq x1 (car pt2) y1 (cadr pt2))
+
+      (if (equal ang 0.0 0.001)
+        (setq txt_pt (list (+ x1 x_gap) (+ y1 (* tht 0.65))))
+        (setq txt_pt (list (- x1 x_gap text_width) (+ y1 (* tht 0.65))))
+      )
+
+      (command "layer" "m" "SB013" "")
+      (command "pline" pt1 pt2 pt3 "") (setq leader_ent (entlast))
+
+      (if (= 0 (cdr (assoc 40 (tblsearch "STYLE" (getvar "TEXTSTYLE")))))
+        (command "text" txt_pt tht 0.0 jewon_display)
+        (command "text" txt_pt 0.0 jewon_display)
+      )
+      (setq text_ent (entlast))
+
+      ;; 보조 관경 텍스트가 있으면 메인 텍스트의 관경(175mm) 바로 위에 추가
+      (if (/= sub_pipe "")
+        (progn
+          (setq prefix_box (textbox (list (cons 1 (strcat sulchi_val "/" mat_txt "/")) (cons 40 tht) (cons 7 (getvar "TEXTSTYLE")))))
+          (setq prefix_width (abs (- (car (cadr prefix_box)) (car (car prefix_box)))))
+          (setq sub_txt_pt (list (+ (car txt_pt) prefix_width (* tht 0.5)) (+ (cadr txt_pt) (* tht 1.5))))
+          (if (= 0 (cdr (assoc 40 (tblsearch "STYLE" (getvar "TEXTSTYLE")))))
+            (command "text" sub_txt_pt tht 0.0 sub_pipe)
+            (command "text" sub_txt_pt 0.0 sub_pipe)
+          )
+        )
+      )
+
+      ;; 단면(사각테두리 + 원 + 해치) 위치 사용자 지정 및 시작점(pt1)에서 가장 가까운 꼭지점으로 인출선 연결
+      (setq sec_pt (getpoint "\n단면(사각테두리/원) 기준점을 선택하세요: "))
+      (if sec_pt
+        (progn
+          (setq sec_corners (ej:draw_section sec_pt *ej:grid*))
+          (setq near_pt (car sec_corners))
+          (foreach cp (cdr sec_corners)
+            (if (< (distance pt1 cp) (distance pt1 near_pt))
+              (setq near_pt cp)
+            )
+          )
+          (command "pline" pt1 near_pt "")
+        )
+      )
+
+      ;; Object Data 저장
+      (if (null (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist)))) (ej:check_table))
+      (if (= exist_id_qty 0) (ade_odaddrecord selgan "EJ_DATA"))
+      (ade_odsetfield selgan "EJ_DATA" "YEAR"   0 sulchi_val)
+      (ade_odsetfield selgan "EJ_DATA" "MAT"    0 mat_txt)
+      (ade_odsetfield selgan "EJ_DATA" "PIPE"   0 (if (/= sub_pipe "") (strcat main_pipe " " sub_pipe) main_pipe))
+      (ade_odsetfield selgan "EJ_DATA" "CORR"   0 corr_str)
+      (ade_odsetfield selgan "EJ_DATA" "DEPTH"  0 simdo_val)
+      (ade_odsetfield selgan "EJ_DATA" "LEN"    0 gangudist)
+      (ade_odsetfield selgan "EJ_DATA" "SPEC"   0 jewon_display)
+
+      ;; XData 연결
+      (setq xdata (list (list -3 (list "EJ_LINK" (cons 1005 (cdr (assoc 5 (entget text_ent))))))))
+      (entmod (append (entget selgan) xdata))
+
+      (setvar "clayer" old_layer) (setvar "osmode" old_osmode)
+      (princ "\n[EJ] 전기관로 입력 및 단면 작도 완료.")
+    )
+  )
+  (princ)
+)
+
+(princ "\nEJ_KR (전기관로 제원 입력 및 단면 작도) 로드됨. 실행하려면 EJ를 입력하세요.")
+(princ)
