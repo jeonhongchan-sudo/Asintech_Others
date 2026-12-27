@@ -140,6 +140,7 @@
 )
 
 ;; --- 배열(3단 x 10열) 기반 보정값(가로 X 세로) 및 관경/공수 요약 계산 ---
+;; cell: (dia . is_h) -> dia > 0: 관, dia < 0: 공백(abs dia), dia = 0: 빈칸
 (defun ej:calc_layout (grid_rows mat / gap row clean_row non_empty_rows w_list h_list tot_w tot_h
                                        dia_counts p d is_h pair cur_cnt cur_h
                                        main_str sub_str sorted_dias)
@@ -147,7 +148,7 @@
   (setq non_empty_rows nil w_list nil h_list nil dia_counts nil)
 
   (foreach row grid_rows
-    (setq clean_row (vl-remove-if '(lambda (p) (= (car p) 0)) row))
+    (setq clean_row (vl-remove-if '(lambda (p) (<= (car p) 0)) row))
     (if clean_row
       (progn
         (setq non_empty_rows (append non_empty_rows (list clean_row)))
@@ -206,18 +207,140 @@
   )
 )
 
+;; --- DCL 이미지 타일 실시간 단면 미리보기 ---
+(defun ej:draw_preview_image (/ img_w img_h max_dia max_r r c cell dia is_h slot_size
+                                row_heights row_max row_last_c row_w draw_w draw_h
+                                scale ox oy x1 y1 x2 y2 cur_y row_h cx rad px py
+                                seg ang1 ang2 ix1 iy1 ix2 iy2)
+  (setq img_w (dimx_tile "sec_preview")
+        img_h (dimy_tile "sec_preview"))
+  (start_image "sec_preview")
+  (fill_image 0 0 img_w img_h 0) ; 검정 배경
+
+  (setq max_dia 0 max_r -1 r 0)
+  (foreach row *ej:grid*
+    (foreach cell row
+      (setq dia (car cell))
+      (if (/= dia 0)
+        (progn
+          (if (> r max_r) (setq max_r r))
+          (if (> dia max_dia) (setq max_dia dia))
+        )
+      )
+    )
+    (setq r (1+ r))
+  )
+
+  (if (and (>= max_r 0) (> max_dia 0))
+    (progn
+      (setq slot_size (/ max_dia 100.0))
+      (setq row_heights nil draw_w 0.0 draw_h 0.0 r 0)
+      (while (<= r max_r)
+        (setq row_max 0 row_last_c -1 c 0)
+        (foreach cell (nth r *ej:grid*)
+          (if (/= (car cell) 0)
+            (progn
+              (setq row_last_c c)
+              (if (> (car cell) row_max) (setq row_max (car cell)))
+            )
+          )
+          (setq c (1+ c))
+        )
+        (setq row_w 0.0 c 0)
+        (while (<= c row_last_c)
+          (setq dia (car (nth c (nth r *ej:grid*))))
+          (setq row_w (+ row_w (cond ((> dia 0) (/ dia 100.0)) ((< dia 0) (abs dia)) (t slot_size))))
+          (setq c (1+ c))
+        )
+        (if (> row_w draw_w) (setq draw_w row_w))
+        (setq row_h (if (> row_max 0) (/ row_max 100.0) slot_size))
+        (setq row_heights (append row_heights (list row_h)))
+        (setq draw_h (+ draw_h row_h))
+        (setq r (1+ r))
+      )
+
+      (if (and (> draw_w 0.0) (> draw_h 0.0))
+        (progn
+          (setq scale (min (/ (* img_w 0.85) draw_w) (/ (* img_h 0.80) draw_h)))
+          (setq ox (/ (- img_w (* draw_w scale)) 2.0))
+          (setq oy (/ (+ img_h (* draw_h scale)) 2.0)) ; 화면 Y는 아래가 +
+
+          ;; 외곽 사각 테두리 (흰색 7)
+          (setq x1 (fix ox) y1 (fix (- oy (* draw_h scale)))
+                x2 (fix (+ ox (* draw_w scale))) y2 (fix oy))
+          (vector_image x1 y1 x2 y1 7)
+          (vector_image x2 y1 x2 y2 7)
+          (vector_image x2 y2 x1 y2 7)
+          (vector_image x1 y2 x1 y1 7)
+
+          ;; 각 단 원 그리기 (16각형 근사, 공수 해치는 노란색/채움선)
+          (setq cur_y 0.0 r 0)
+          (while (<= r max_r)
+            (setq row_h (nth r row_heights))
+            (setq cx 0.0)
+            (foreach cell (nth r *ej:grid*)
+              (setq dia (car cell) is_h (cdr cell))
+              (cond
+                ((> dia 0)
+                  (setq rad (/ (/ dia 100.0) 2.0))
+                  (setq px (+ ox (* (+ cx rad) scale))
+                        py (- oy (* (+ cur_y (/ row_h 2.0)) scale)))
+                  (setq seg 0)
+                  (repeat 16
+                    (setq ang1 (* seg (/ (* 2.0 pi) 16.0))
+                          ang2 (* (1+ seg) (/ (* 2.0 pi) 16.0)))
+                    (setq ix1 (fix (+ px (* rad scale (cos ang1))))
+                          iy1 (fix (- py (* rad scale (sin ang1))))
+                          ix2 (fix (+ px (* rad scale (cos ang2))))
+                          iy2 (fix (- py (* rad scale (sin ang2)))))
+                    (vector_image ix1 iy1 ix2 iy2 (if is_h 2 7))
+                    (setq seg (1+ seg))
+                  )
+                  (if is_h
+                    (progn
+                      (vector_image (fix (- px (* rad scale 0.6))) (fix (- py (* rad scale 0.6)))
+                                    (fix (+ px (* rad scale 0.6))) (fix (+ py (* rad scale 0.6))) 2)
+                      (vector_image (fix (- px (* rad scale 0.6))) (fix (+ py (* rad scale 0.6)))
+                                    (fix (+ px (* rad scale 0.6))) (fix (- py (* rad scale 0.6))) 2)
+                    )
+                  )
+                  (setq cx (+ cx (* rad 2.0)))
+                )
+                ((< dia 0) (setq cx (+ cx (abs dia))))
+                (t (setq cx (+ cx slot_size)))
+              )
+            )
+            (setq cur_y (+ cur_y row_h))
+            (setq r (1+ r))
+          )
+        )
+      )
+    )
+  )
+  (end_image)
+)
+
 ;; --- DCL 3x10 격자 및 미리보기 갱신 ---
-(defun ej:update_grid_ui (/ r c key cell dia is_h mat res)
+(defun ej:update_grid_ui (/ r c key cell dia is_h mat res vis_str cell_lbl)
   (setq r 0)
   (repeat 3
-    (setq c 0)
+    (setq c 0 vis_str "")
     (repeat 10
       (setq key (strcat "g_" (itoa r) "_" (itoa c)))
       (setq cell (nth c (nth r *ej:grid*)))
       (setq dia (car cell) is_h (cdr cell))
-      (set_tile key (if (= dia 0) "." (strcat (itoa dia) (if is_h "*" ""))))
+      (setq cell_lbl
+        (cond
+          ((> dia 0) (strcat (itoa dia) (if is_h "*" "")))
+          ((< dia 0) (strcat "G" (rtos (abs dia) 2 2)))
+          (t ".")
+        )
+      )
+      (set_tile key cell_lbl)
+      (setq vis_str (strcat vis_str (if (= cell_lbl ".") " [ . ] " (strcat " [" cell_lbl "] "))))
       (setq c (1+ c))
     )
+    (set_tile (strcat "vis_" (itoa r)) vis_str)
     (setq r (1+ r))
   )
   (setq mat (nth (atoi (get_tile "mat_list")) '("ELP" "PE" "SP" "HP" "PVC")))
@@ -228,29 +351,56 @@
               (if (/= (cadddr res) "") (strcat " + " (cadddr res)) "")
               "  |  보정: " (rtos (car res) 2 2) "X" (rtos (cadr res) 2 2))
     )
-    (set_tile "preview_txt" "각 칸을 클릭하여 관경과 공수(해치)를 입력하세요")
+    (set_tile "preview_txt" "각 칸을 클릭하여 관경 또는 공백을 입력하세요")
   )
+  (ej:draw_preview_image)
 )
 
-;; --- 셀 클릭 시 관경 및 공수 입력 팝업 ---
-(defun ej:edit_cell (r c / cell cur_dia cur_h sub_dcl sub_res new_dia new_h row_lst)
+;; --- 셀 클릭 시 관경(원) 또는 공백(간격) 입력 팝업 ---
+(defun ej:edit_cell (r c / cell cur_dia cur_h sub_res is_gap new_val new_h row_lst)
   (setq cell (nth c (nth r *ej:grid*)))
   (setq cur_dia (car cell) cur_h (cdr cell))
 
   (if (new_dialog "ej_cell_dlg" *ej:dcl_id*)
     (progn
-      (set_tile "cell_dia" (if (> cur_dia 0) (itoa cur_dia) ""))
-      (set_tile "cell_hatch" (if cur_h "1" "0"))
-      (mode_tile "cell_dia" 2)
-      (action_tile "btn_del" "(setq new_dia 0 new_h nil)(done_dialog 2)")
+      (if (< cur_dia 0)
+        (progn
+          (set_tile "type_gap" "1")
+          (set_tile "cell_val" (rtos (abs cur_dia) 2 2))
+          (mode_tile "cell_hatch" 1)
+        )
+        (progn
+          (set_tile "type_pipe" "1")
+          (set_tile "cell_val" (if (> cur_dia 0) (itoa cur_dia) ""))
+          (set_tile "cell_hatch" (if cur_h "1" "0"))
+          (mode_tile "cell_hatch" 0)
+        )
+      )
+      (mode_tile "cell_val" 2)
+      (action_tile "type_pipe" "(mode_tile \"cell_hatch\" 0)(mode_tile \"cell_val\" 2)")
+      (action_tile "type_gap"  "(set_tile \"cell_hatch\" \"0\")(mode_tile \"cell_hatch\" 1)(mode_tile \"cell_val\" 2)")
+      (action_tile "btn_del" "(setq new_val 0 new_h nil)(done_dialog 2)")
       (action_tile "accept"
-        "(setq new_dia (atoi (get_tile \"cell_dia\")) new_h (= (get_tile \"cell_hatch\") \"1\"))(done_dialog 1)"
+        "(setq is_gap (= (get_tile \"type_gap\") \"1\") new_val (atof (get_tile \"cell_val\")) new_h (= (get_tile \"cell_hatch\") \"1\"))(done_dialog 1)"
       )
       (setq sub_res (start_dialog))
-      (if (or (= sub_res 1) (= sub_res 2))
+      (if (= sub_res 1)
         (progn
-          (if (<= new_dia 0) (setq new_dia 0 new_h nil))
-          (setq row_lst (ej:replace_nth c (cons new_dia new_h) (nth r *ej:grid*)))
+          (if (<= new_val 0.0)
+            (setq new_val 0 new_h nil)
+            (if is_gap
+              (setq new_val (- new_val) new_h nil)
+              (setq new_val (fix new_val))
+            )
+          )
+          (setq row_lst (ej:replace_nth c (cons new_val new_h) (nth r *ej:grid*)))
+          (setq *ej:grid* (ej:replace_nth r row_lst *ej:grid*))
+          (ej:update_grid_ui)
+        )
+      )
+      (if (= sub_res 2)
+        (progn
+          (setq row_lst (ej:replace_nth c (cons 0 nil) (nth r *ej:grid*)))
           (setq *ej:grid* (ej:replace_nth r row_lst *ej:grid*))
           (ej:update_grid_ui)
         )
@@ -259,10 +409,18 @@
   )
 )
 
+;; --- 기준점(base) 기준 각도(ang) 회전 헬퍼 ---
+(defun ej:rot_pt (pt base ang)
+  (if (equal ang 0.0 1e-6)
+    pt
+    (polar base (+ ang (angle base pt)) (distance base pt))
+  )
+)
+
 ;; --- 단면(사각테두리 + 원 + 선택된 관 해치) 작도 함수 ---
-;; 가로 칸 크기(slot_size)는 전체 최대 관경 기준, 각 단의 높이는 해당 단의 최대 관경 기준
-(defun ej:draw_section (base_pt grid_rows / bx by max_dia max_r max_c r c cell dia is_h slot_size
-                                           row_heights row_max draw_w draw_h cur_y row_h p1 p2 p3 p4 cx cy rad)
+;; 가로 칸 크기(slot_size)는 전체 최대 관경 기준, 각 단의 높이는 해당 단의 최대 관경 기준, sec_ang으로 회전
+(defun ej:draw_section (base_pt grid_rows sec_ang / bx by max_dia max_r max_c r c cell dia is_h slot_size
+                                                   row_heights row_max draw_w draw_h cur_y row_h p1 p2 p3 p4 cx cy cpt rad)
   (setq bx (car base_pt) by (cadr base_pt))
   (setq max_dia 0 max_r 0 max_c 0 r 0)
   (foreach row grid_rows
@@ -282,50 +440,63 @@
   )
 
   (setq slot_size (/ max_dia 100.0))
-  (setq draw_w (* (1+ max_c) slot_size))
 
-  ;; 각 단(0 ~ max_r)의 높이 계산: 해당 단에 관이 있으면 최대 관경/100, 빈 단이면 slot_size
-  (setq row_heights nil draw_h 0.0 r 0)
+  ;; 각 단(0 ~ max_r)의 실제 폭(관들은 밀착, 빈 칸은 slot_size)과 높이 계산
+  (setq row_heights nil draw_w 0.0 draw_h 0.0 r 0)
   (while (<= r max_r)
-    (setq row_max 0)
+    (setq row_max 0 row_last_c -1 c 0)
     (foreach cell (nth r grid_rows)
-      (if (> (car cell) row_max) (setq row_max (car cell)))
+      (if (/= (car cell) 0)
+        (progn
+          (setq row_last_c c)
+          (if (> (car cell) row_max) (setq row_max (car cell)))
+        )
+      )
+      (setq c (1+ c))
     )
+    (setq row_w 0.0 c 0)
+    (while (<= c row_last_c)
+      (setq dia (car (nth c (nth r grid_rows))))
+      (setq row_w (+ row_w (cond ((> dia 0) (/ dia 100.0)) ((< dia 0) (abs dia)) (t slot_size))))
+      (setq c (1+ c))
+    )
+    (if (> row_w draw_w) (setq draw_w row_w))
     (setq row_h (if (> row_max 0) (/ row_max 100.0) slot_size))
     (setq row_heights (append row_heights (list row_h)))
     (setq draw_h (+ draw_h row_h))
     (setq r (1+ r))
   )
 
-  (setq p1 (list bx by)
-        p2 (list (+ bx draw_w) by)
-        p3 (list (+ bx draw_w) (+ by draw_h))
-        p4 (list bx (+ by draw_h)))
+  (setq p1 (ej:rot_pt (list bx by) base_pt sec_ang)
+        p2 (ej:rot_pt (list (+ bx draw_w) by) base_pt sec_ang)
+        p3 (ej:rot_pt (list (+ bx draw_w) (+ by draw_h)) base_pt sec_ang)
+        p4 (ej:rot_pt (list bx (+ by draw_h)) base_pt sec_ang))
 
   ;; 외곽 사각 테두리
-  (entmake (list (cons 0 "LWPOLYLINE") (cons 100 "AcDbEntity") (cons 100 "AcDbPolyline")
+  (entmake (list (cons 0 "LWPOLYLINE") (cons 8 "SC983") (cons 100 "AcDbEntity") (cons 100 "AcDbPolyline")
                  (cons 90 4) (cons 70 1)
                  (cons 10 p1) (cons 10 p2) (cons 10 p3) (cons 10 p4)))
 
-  ;; 사용자가 선택한 (행, 열) 위치에 원 및 해치 작도
+  ;; 사용자가 선택한 (행, 열) 위치에 원 및 해치 작도 (관들은 서로 밀착)
   (setq cur_y by r 0)
   (while (<= r max_r)
     (setq row_h (nth r row_heights))
-    (setq c 0)
+    (setq cx bx)
     (foreach cell (nth r grid_rows)
       (setq dia (car cell) is_h (cdr cell))
-      (if (> dia 0)
-        (progn
-          (setq cx (+ bx (* c slot_size) (/ slot_size 2.0)))
-          (setq cy (+ cur_y (/ row_h 2.0)))
+      (cond
+        ((> dia 0)
           (setq rad (/ (/ dia 100.0) 2.0))
+          (setq cpt (ej:rot_pt (list (+ cx rad) (+ cur_y (/ row_h 2.0))) base_pt sec_ang))
           (entmake (list (cons 0 "CIRCLE")
-                         (cons 10 (list cx cy 0.0))
+                         (cons 8 "SC983")
+                         (cons 10 (list (car cpt) (cadr cpt) 0.0))
                          (cons 40 rad)))
           (if is_h
             (entmake
               (list
                 (cons 0 "HATCH")
+                (cons 8 "SC983")
                 (cons 100 "AcDbEntity")
                 (cons 100 "AcDbHatch")
                 (cons 10 (list 0.0 0.0 0.0))
@@ -337,7 +508,7 @@
                 (cons 92 1)
                 (cons 93 1)
                 (cons 72 2)
-                (cons 10 (list cx cy 0.0))
+                (cons 10 (list (car cpt) (cadr cpt) 0.0))
                 (cons 40 rad)
                 (cons 50 0.0)
                 (cons 51 (* 2.0 pi))
@@ -346,13 +517,15 @@
                 (cons 75 0)
                 (cons 76 1)
                 (cons 98 1)
-                (cons 10 (list cx cy 0.0))
+                (cons 10 (list (car cpt) (cadr cpt) 0.0))
               )
             )
           )
+          (setq cx (+ cx (* rad 2.0)))
         )
+        ((< dia 0) (setq cx (+ cx (abs dia))))
+        (t (setq cx (+ cx slot_size)))
       )
-      (setq c (1+ c))
     )
     (setq cur_y (+ cur_y row_h))
     (setq r (1+ r))
@@ -384,9 +557,13 @@
   ;; 동적 DCL 생성 (메인 창 + 셀 입력 서브 창)
   (setq dclpath (strcat (getenv "TEMP") "\\ej_dlg.dcl"))
   (setq f (open dclpath "w"))
-  (write-line "ej_cell_dlg : dialog { label = \"관경 및 공수 입력\";" f)
+  (write-line "ej_cell_dlg : dialog { label = \"관경 / 공백 입력\";" f)
+  (write-line " : radio_row {" f)
+  (write-line "  : radio_button { label = \"관(원) mm\"; key = \"type_pipe\"; }" f)
+  (write-line "  : radio_button { label = \"공백(간격) m\"; key = \"type_gap\"; }" f)
+  (write-line " }" f)
   (write-line " : row {" f)
-  (write-line "  : edit_box { label = \"관경(mm)\"; key = \"cell_dia\"; edit_width = 10; allow_accept = true; }" f)
+  (write-line "  : edit_box { label = \"값(mm 또는 m)\"; key = \"cell_val\"; edit_width = 10; allow_accept = true; }" f)
   (write-line "  : toggle { label = \"공수(채움/해치)\"; key = \"cell_hatch\"; }" f)
   (write-line " }" f)
   (write-line " : row {" f)
@@ -411,8 +588,10 @@
       (setq c (1+ c))
     )
     (write-line "  }" f)
+    (write-line (strcat "  : row { : text { label = \"\"; width = 7; } : text { key = \"vis_" (itoa r) "\"; width = 60; } }") f)
   )
   (write-line "  : row { : text { key = \"preview_txt\"; width = 55; } : button { label = \"전체초기화\"; key = \"btn_clear\"; width = 10; } }" f)
+  (write-line "  : image { key = \"sec_preview\"; width = 62; height = 9; color = 0; }" f)
   (write-line " }" f)
   (write-line " : row { : edit_box { label = \"글자 높이\"; key = \"txt_ht\"; } : edit_box { label = \"텍스트 스타일\"; key = \"txt_st\"; edit_width = 15; } }" f)
   (write-line " : row { : button { label = \"확인\"; key = \"accept\"; is_default = true; } : button { label = \"취소\"; key = \"cancel\"; is_cancel = true; } }" f)
@@ -480,13 +659,17 @@
       (setq exist_id_qty (if (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist)))
                            (ade_odrecordqty selgan "EJ_DATA") 0))
 
-      ;; 인출선 시작점 및 꺽임점(방향) 입력
+      ;; 인출선 시작점, 꺽임점, 텍스트 각도 입력 (0, 90, 180, 270)
       (setvar "osmode" 512) (setq pt1 (getpoint "\n지시선 시작점: "))
-      (setvar "osmode" 0)   (setq pt2 (getpoint pt1 "\n지시선 꺽임점(방향): "))
+      (setvar "osmode" 0)   (setq pt2 (getpoint pt1 "\n지시선 꺽임점: "))
+      (setq ang (getangle pt2 "\n텍스트 방향 클릭 (상/하/좌/우) <우측>: "))
+      (if (not ang)
+        (setq ang 0.0)
+        (setq ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ ang (/ pi 2.0))))) (* 2.0 pi)))
+      )
 
-      ;; 꺽임점 방향에 따라 수평 각도 자동 결정 (0.0 또는 pi)
-      (setq dx (- (car pt2) (car pt1)))
-      (setq ang (if (>= dx 0.0) 0.0 pi))
+      (setq dx (- (car pt2) (car pt1)) dy (- (cadr pt2) (cadr pt1)))
+      (setq is_horz (or (equal ang 0.0 0.001) (equal ang pi 0.001) (equal ang (* pi 2.0) 0.001)))
 
       ;; 제원 문자열 조립 (L연장은 소수점 없이)
       (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (rtos gangudist 2 0) "/D" simdo_val))
@@ -500,48 +683,78 @@
       (setq text_width (abs (- (car (cadr text_bounding_box)) (car (car text_bounding_box)))))
 
       (setq x_gap (* tht 0.65))
-      (setq jullen (+ x_gap text_width (* tht 0.5)))
+      (if (and is_horz
+               (or (and (>= dx 0) (< dy 0) (equal ang pi 0.001))
+                   (and (< dx 0) (< dy 0) (equal ang 0.0 0.001))))
+        (progn
+          (setq x_gap (+ (* tht 1.0) (/ (* tht 2.0 (abs dx)) (max 0.1 (abs dy)))))
+          (setq max_gap (max (* text_width 1.5) (* tht 10.0)))
+          (if (> x_gap max_gap) (setq x_gap max_gap))
+        )
+      )
+      (if is_horz
+        (setq jullen (+ x_gap text_width (* tht 0.5)))
+        (setq jullen (+ text_width (* tht 0.5)))
+      )
       (setq pt3 (polar pt2 ang jullen))
       (setq x1 (car pt2) y1 (cadr pt2))
 
-      (if (equal ang 0.0 0.001)
-        (setq txt_pt (list (+ x1 x_gap) (+ y1 (* tht 0.65))))
-        (setq txt_pt (list (- x1 x_gap text_width) (+ y1 (* tht 0.65))))
-      )
-
-      (command "layer" "m" "SB013" "")
-      (command "pline" pt1 pt2 pt3 "") (setq leader_ent (entlast))
-
-      (if (= 0 (cdr (assoc 40 (tblsearch "STYLE" (getvar "TEXTSTYLE")))))
-        (command "text" txt_pt tht 0.0 jewon_display)
-        (command "text" txt_pt 0.0 jewon_display)
-      )
-      (setq text_ent (entlast))
-
-      ;; 보조 관경 텍스트가 있으면 메인 텍스트의 관경(175mm) 바로 위에 추가
-      (if (/= sub_pipe "")
-        (progn
-          (setq prefix_box (textbox (list (cons 1 (strcat sulchi_val "/" mat_txt "/")) (cons 40 tht) (cons 7 (getvar "TEXTSTYLE")))))
-          (setq prefix_width (abs (- (car (cadr prefix_box)) (car (car prefix_box)))))
-          (setq sub_txt_pt (list (+ (car txt_pt) prefix_width (* tht 0.5)) (+ (cadr txt_pt) (* tht 1.5))))
-          (if (= 0 (cdr (assoc 40 (tblsearch "STYLE" (getvar "TEXTSTYLE")))))
-            (command "text" sub_txt_pt tht 0.0 sub_pipe)
-            (command "text" sub_txt_pt 0.0 sub_pipe)
+      (cond
+        (is_horz
+          (setq text_rot 0.0)
+          (if (equal ang 0.0 0.001)
+            (setq txt_pt (list (+ x1 x_gap) (+ y1 (* tht 0.65))))
+            (setq txt_pt (list (- x1 x_gap text_width) (+ y1 (* tht 0.65))))
+          )
+        )
+        (t
+          (if (>= dx 0)
+            (setq text_rot (* pi 1.5) txt_pt (list (+ x1 (* tht 0.65)) (max y1 (cadr pt3))))
+            (setq text_rot (* pi 0.5) txt_pt (list (- x1 (* tht 0.65)) (min y1 (cadr pt3))))
           )
         )
       )
 
-      ;; 단면(사각테두리 + 원 + 해치) 위치 사용자 지정 및 시작점(pt1)에서 가장 가까운 꼭지점으로 인출선 연결
+      (command "layer" "m" "SC982" "")
+      (command "pline" pt1 pt2 pt3 "") (setq leader_ent (entlast))
+
+      (command "layer" "m" "SC992" "")
+      (if (= 0 (cdr (assoc 40 (tblsearch "STYLE" (getvar "TEXTSTYLE")))))
+        (command "text" txt_pt tht (/ (* text_rot 180.0) pi) jewon_display)
+        (command "text" txt_pt (/ (* text_rot 180.0) pi) jewon_display)
+      )
+      (setq text_ent (entlast))
+
+      ;; 보조 관경 텍스트가 있으면 메인 텍스트의 관경 바로 위에 추가 (왼쪽으로 반칸 이동 반영)
+      (if (/= sub_pipe "")
+        (progn
+          (setq prefix_box (textbox (list (cons 1 (strcat sulchi_val "/" mat_txt "/")) (cons 40 tht) (cons 7 (getvar "TEXTSTYLE")))))
+          (setq prefix_width (abs (- (car (cadr prefix_box)) (car (car prefix_box)))))
+          (setq sub_txt_pt (polar (polar txt_pt text_rot (+ prefix_width (* tht 0.25))) (+ text_rot (/ pi 2.0)) (* tht 1.5)))
+          (if (= 0 (cdr (assoc 40 (tblsearch "STYLE" (getvar "TEXTSTYLE")))))
+            (command "text" sub_txt_pt tht (/ (* text_rot 180.0) pi) sub_pipe)
+            (command "text" sub_txt_pt (/ (* text_rot 180.0) pi) sub_pipe)
+          )
+        )
+      )
+
+      ;; 단면(사각테두리 + 원 + 해치) 위치 및 방향 사용자 지정 후 가장 가까운 꼭지점으로 인출선 연결
       (setq sec_pt (getpoint "\n단면(사각테두리/원) 기준점을 선택하세요: "))
       (if sec_pt
         (progn
-          (setq sec_corners (ej:draw_section sec_pt *ej:grid*))
+          (setq sec_ang (getangle sec_pt "\n단면 방향 클릭 (상/하/좌/우) <우측>: "))
+          (if (not sec_ang)
+            (setq sec_ang 0.0)
+            (setq sec_ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ sec_ang (/ pi 2.0))))) (* 2.0 pi)))
+          )
+          (setq sec_corners (ej:draw_section sec_pt *ej:grid* sec_ang))
           (setq near_pt (car sec_corners))
           (foreach cp (cdr sec_corners)
             (if (< (distance pt1 cp) (distance pt1 near_pt))
               (setq near_pt cp)
             )
           )
+          (command "layer" "m" "SC983" "")
           (command "pline" pt1 near_pt "")
         )
       )
