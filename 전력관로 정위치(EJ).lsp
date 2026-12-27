@@ -417,6 +417,303 @@
   )
 )
 
+;; --- 마우스 위치 미리보기 임시 엔티티 관리 ---
+(defun ej:preview_clear (/ ent)
+  (foreach ent (if (boundp '*ej:preview_entities*) *ej:preview_entities* nil)
+    (if (and ent (entget ent)) (entdel ent))
+  )
+  (setq *ej:preview_entities* nil)
+)
+
+(defun ej:preview_add (elist / ent)
+  (setq ent (entmakex elist))
+  (if ent (setq *ej:preview_entities* (append *ej:preview_entities* (list ent))))
+  ent
+)
+
+;; --- 문자열 배치 계산 및 임시 텍스트 미리보기 ---
+(defun ej:preview_text (pt1 pt2 ang dx jewon_display tht sub_pipe / is_horz dy x_gap text_width
+                                        temp_text_elist text_bounding_box jullen pt3 x1 y1
+                                        text_rot txt_pt prefix_box prefix_width sub_txt_pt style max_gap)
+  (setq dx (- (car pt2) (car pt1)))
+  (setq dy (- (cadr pt2) (cadr pt1)))
+  (setq is_horz (or (equal ang 0.0 0.001) (equal ang pi 0.001) (equal ang (* pi 2.0) 0.001)))
+  (setq style (getvar "TEXTSTYLE"))
+  (setq temp_text_elist (list (cons 1 jewon_display) (cons 40 tht) (cons 7 style)))
+  (setq text_bounding_box (textbox temp_text_elist))
+  (setq text_width (abs (- (car (cadr text_bounding_box)) (car (car text_bounding_box)))))
+  (setq x_gap (* tht 0.65))
+  (if (and is_horz
+           (or (and (>= dx 0) (< dy 0) (equal ang pi 0.001))
+               (and (< dx 0) (< dy 0) (equal ang 0.0 0.001))))
+    (progn
+      (setq x_gap (+ (* tht 1.0) (/ (* tht 2.0 (abs dx)) (max 0.1 (abs dy)))))
+      (setq max_gap (max (* text_width 1.5) (* tht 10.0)))
+      (if (> x_gap max_gap) (setq x_gap max_gap))
+    )
+  )
+  (setq jullen (if is_horz
+                 (+ x_gap text_width (* tht 0.5))
+                 (+ text_width (* tht 0.5))))
+  (setq pt3 (polar pt2 ang jullen)
+        x1 (car pt2) y1 (cadr pt2))
+  (cond
+    (is_horz
+      (setq text_rot 0.0)
+      (if (equal ang 0.0 0.001)
+        (setq txt_pt (list (+ x1 x_gap) (+ y1 (* tht 0.65))))
+        (setq txt_pt (list (- x1 x_gap text_width) (+ y1 (* tht 0.65))))
+      )
+    )
+    (t
+      (if (>= dx 0)
+        (setq text_rot (* pi 1.5) txt_pt (list (+ x1 (* tht 0.65)) (max y1 (cadr pt3))))
+        (setq text_rot (* pi 0.5) txt_pt (list (- x1 (* tht 0.65)) (min y1 (cadr pt3))))
+      )
+    )
+  )
+  (ej:preview_add
+    (list (cons 0 "LINE") (cons 100 "AcDbEntity") (cons 100 "AcDbLine")
+          (cons 10 pt1) (cons 11 pt2)))
+  (ej:preview_add
+    (list (cons 0 "LINE") (cons 100 "AcDbEntity") (cons 100 "AcDbLine")
+          (cons 10 pt2) (cons 11 pt3)))
+  (ej:preview_add
+    (list (cons 0 "TEXT") (cons 8 "0")
+          (cons 10 txt_pt) (cons 40 tht) (cons 1 jewon_display)
+          (cons 50 text_rot) (cons 7 style) (cons 72 0)))
+  (if (/= sub_pipe "")
+    (progn
+      (setq prefix_box (textbox (list (cons 1 (strcat sulchi_val "/" mat_txt "/")) (cons 40 tht) (cons 7 style))))
+      (setq prefix_width (abs (- (car (cadr prefix_box)) (car (car prefix_box)))))
+      (setq sub_txt_pt (polar (polar txt_pt text_rot (+ prefix_width (* tht 0.25))) (+ text_rot (/ pi 2.0)) (* tht 1.5)))
+      (ej:preview_add
+        (list (cons 0 "TEXT") (cons 8 "0")
+              (cons 10 sub_txt_pt) (cons 40 tht) (cons 1 sub_pipe)
+              (cons 50 text_rot) (cons 7 style) (cons 72 0)))
+    )
+  )
+  (list pt3 txt_pt sub_txt_pt)
+)
+
+;; --- 단면 위치 미리보기: 사각테두리, 원, 인출선 및 제원 문자열 ---
+(defun ej:preview_section (base_pt grid_rows sec_ang pt1 pt2 ang dx jewon_display tht sub_pipe / bx by max_dia max_r r c cell dia is_h
+                                                     slot_size row_heights row_max row_last_c draw_w draw_h
+                                                     cur_y row_h cx rad cpt p1 p2 p3 p4 near_pt cp)
+  (ej:preview_clear)
+  (setq bx (car base_pt) by (cadr base_pt)
+        max_dia 0 max_r 0 r 0)
+  (foreach row grid_rows
+    (setq c 0)
+    (foreach cell row
+      (setq dia (car cell))
+      (if (> dia 0)
+        (progn
+          (if (> dia max_dia) (setq max_dia dia))
+          (if (> r max_r) (setq max_r r))
+        )
+      )
+      (setq c (1+ c))
+    )
+    (setq r (1+ r))
+  )
+  (if (> max_dia 0)
+    (progn
+      (setq slot_size (/ max_dia 100.0)
+            row_heights nil draw_w 0.0 draw_h 0.0 r 0)
+      (while (<= r max_r)
+        (setq row_max 0 row_last_c -1 c 0)
+        (foreach cell (nth r grid_rows)
+          (if (/= (car cell) 0)
+            (progn
+              (setq row_last_c c)
+              (if (> (car cell) row_max) (setq row_max (car cell)))
+            )
+          )
+          (setq c (1+ c))
+        )
+        (setq row_w 0.0 c 0)
+        (while (<= c row_last_c)
+          (setq dia (car (nth c (nth r grid_rows))))
+          (setq row_w (+ row_w (cond ((> dia 0) (/ dia 100.0))
+                                     ((< dia 0) (abs dia))
+                                     (t slot_size))))
+          (setq c (1+ c))
+        )
+        (if (> row_w draw_w) (setq draw_w row_w))
+        (setq row_h (if (> row_max 0) (/ row_max 100.0) slot_size))
+        (setq row_heights (append row_heights (list row_h)))
+        (setq draw_h (+ draw_h row_h))
+        (setq r (1+ r))
+      )
+
+      (setq p1 (ej:rot_pt (list bx by) base_pt sec_ang)
+            p2 (ej:rot_pt (list (+ bx draw_w) by) base_pt sec_ang)
+            p3 (ej:rot_pt (list (+ bx draw_w) (+ by draw_h)) base_pt sec_ang)
+            p4 (ej:rot_pt (list bx (+ by draw_h)) base_pt sec_ang))
+
+      (ej:preview_add
+        (list (cons 0 "LWPOLYLINE") (cons 100 "AcDbEntity") (cons 100 "AcDbPolyline")
+              (cons 90 4) (cons 70 1)
+              (cons 10 p1) (cons 10 p2) (cons 10 p3) (cons 10 p4)))
+
+      (setq cur_y by r 0)
+      (while (<= r max_r)
+        (setq row_h (nth r row_heights) cx bx)
+        (foreach cell (nth r grid_rows)
+          (setq dia (car cell))
+          (if (> dia 0)
+            (progn
+              (setq rad (/ (/ dia 100.0) 2.0)
+                    cpt (ej:rot_pt (list (+ cx rad) (+ cur_y (/ row_h 2.0))) base_pt sec_ang))
+              (ej:preview_add
+                (list (cons 0 "CIRCLE") (cons 100 "AcDbEntity")
+                      (cons 100 "AcDbCircle") (cons 10 cpt) (cons 40 rad)))
+              (setq cx (+ cx (* rad 2.0)))
+            )
+            (if (< dia 0)
+              (setq cx (+ cx (abs dia)))
+              (setq cx (+ cx slot_size))
+            )
+          )
+        )
+        (setq cur_y (+ cur_y row_h) r (1+ r))
+      )
+
+      (setq near_pt p1)
+      (foreach cp (list p1 p2 p3 p4)
+        (if (< (distance pt1 cp) (distance pt1 near_pt))
+          (setq near_pt cp)
+        )
+      )
+      (ej:preview_add
+        (list (cons 0 "LINE") (cons 100 "AcDbEntity") (cons 100 "AcDbLine")
+              (cons 10 pt1) (cons 11 near_pt)))
+      (ej:preview_text pt1 pt2 ang dx jewon_display tht sub_pipe)
+    )
+  )
+)
+
+;; grread 좌표 선택 미리보기
+(defun ej:rubber_point (prompt base_pt grid_rows sec_ang pt1 pt2 ang dx jewon_display tht sub_pipe / data mode pt)
+  (princ prompt)
+  (while (not pt)
+    (setq data (grread t 15 0)
+          mode (car data)
+          data (cadr data))
+    (cond
+      ((= mode 3)
+        (setq pt data))
+      ((or (= mode 5) (= mode 25))
+        (ej:preview_section data grid_rows sec_ang pt1 pt2 ang dx jewon_display tht sub_pipe))
+      ((= mode 2)
+        (cond
+          ((= data 13) (setq pt base_pt))
+          ((= data 32) (setq pt base_pt))
+          ((or (= data 27) (= data 3)) (ej:preview_clear) (setq pt 'cancel))
+        )
+      )
+    )
+  )
+  (ej:preview_clear)
+  (if (= pt 'cancel) nil pt)
+)
+
+;; grread 인출선 꺾임점 및 문자열 미리보기
+(defun ej:rubber_leader_point (prompt pt1 jewon_display tht sub_pipe / data mode pt dx)
+  (princ prompt)
+  (ej:preview_clear)
+  (while (not pt)
+    (setq data (grread t 15 0)
+          mode (car data)
+          data (cadr data))
+    (if (= mode 3)
+      (setq pt data)
+      (if (or (= mode 5) (= mode 25))
+        (progn
+          (ej:preview_clear)
+          (ej:preview_add
+            (list (cons 0 "LINE") (cons 100 "AcDbEntity") (cons 100 "AcDbLine")
+                  (cons 10 pt1) (cons 11 data)))
+          (setq dx (- (car data) (car pt1)))
+          (ej:preview_text pt1 data 0.0 dx jewon_display tht sub_pipe)
+        )
+        (if (= mode 2)
+          (cond
+            ((= data 13) (setq pt pt1))
+            ((= data 32) (setq pt pt1))
+            ((or (= data 27) (= data 3))
+              (ej:preview_clear)
+              (setq pt 'cancel)
+            )
+          )
+        )
+      )
+    )
+  )
+  (ej:preview_clear)
+  (if (= pt 'cancel) nil pt)
+)
+;; grread 텍스트 방향 선택 및 제원 문자열 미리보기
+(defun ej:rubber_text_angle (prompt pt1 pt2 dx jewon_display tht sub_pipe / data mode ang cur_ang)
+  (princ prompt)
+  (setq cur_ang 0.0)
+  (ej:preview_clear)
+  (ej:preview_text pt1 pt2 cur_ang dx jewon_display tht sub_pipe)
+  (while (not ang)
+    (setq data (grread t 15 0)
+          mode (car data)
+          data (cadr data))
+    (cond
+      ((= mode 3)
+        (setq cur_ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ (angle pt2 data) (/ pi 2.0))))) (* 2.0 pi))
+              ang cur_ang))
+      ((or (= mode 5) (= mode 25))
+        (setq cur_ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ (angle pt2 data) (/ pi 2.0))))) (* 2.0 pi)))
+        (ej:preview_clear)
+        (ej:preview_text pt1 pt2 cur_ang dx jewon_display tht sub_pipe))
+      ((= mode 2)
+        (cond
+          ((= data 13) (setq ang 0.0))
+          ((= data 32) (setq ang 0.0))
+          ((or (= data 27) (= data 3)) (ej:preview_clear) (setq ang 'cancel))
+        )
+      )
+    )
+  )
+  (ej:preview_clear)
+  (if (= ang 'cancel) nil ang)
+)
+
+;; grread 방향 선택 미리보기
+(defun ej:rubber_angle (prompt base_pt grid_rows pt1 pt2 dx jewon_display tht sub_pipe leader_ang / data mode ang cur_ang)
+  (princ prompt)
+  (setq cur_ang 0.0)
+  (ej:preview_section base_pt grid_rows cur_ang pt1 pt2 leader_ang dx jewon_display tht sub_pipe)
+  (while (not ang)
+    (setq data (grread t 15 0)
+          mode (car data)
+          data (cadr data))
+    (cond
+      ((= mode 3)
+        (setq cur_ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ (angle base_pt data) (/ pi 2.0))))) (* 2.0 pi))
+              ang cur_ang))
+      ((or (= mode 5) (= mode 25))
+        (setq cur_ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ (angle base_pt data) (/ pi 2.0))))) (* 2.0 pi)))
+        (ej:preview_section base_pt grid_rows cur_ang pt1 pt2 leader_ang dx jewon_display tht sub_pipe))
+      ((= mode 2)
+        (cond
+          ((= data 13) (setq ang 0.0))
+          ((= data 32) (setq ang 0.0))
+          ((or (= data 27) (= data 3)) (ej:preview_clear) (setq ang 'cancel))
+        )
+      )
+    )
+  )
+  (ej:preview_clear)
+  (if (= ang 'cancel) nil ang)
+)
+
 ;; --- 단면(사각테두리 + 원 + 선택된 관 해치) 작도 함수 ---
 ;; 가로 칸 크기(slot_size)는 전체 최대 관경 기준, 각 단의 높이는 해당 단의 최대 관경 기준, sec_ang으로 회전
 (defun ej:draw_section (base_pt grid_rows sec_ang / bx by max_dia max_r max_c r c cell dia is_h slot_size
@@ -659,24 +956,22 @@
       (setq exist_id_qty (if (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist)))
                            (ade_odrecordqty selgan "EJ_DATA") 0))
 
-      ;; 인출선 시작점, 꺽임점, 텍스트 각도 입력 (0, 90, 180, 270)
-      (setvar "osmode" 512) (setq pt1 (getpoint "\n지시선 시작점: "))
-      (setvar "osmode" 0)   (setq pt2 (getpoint pt1 "\n지시선 꺽임점: "))
-      (setq ang (getangle pt2 "\n텍스트 방향 클릭 (상/하/좌/우) <우측>: "))
-      (if (not ang)
-        (setq ang 0.0)
-        (setq ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ ang (/ pi 2.0))))) (* 2.0 pi)))
-      )
-
-      (setq dx (- (car pt2) (car pt1)) dy (- (cadr pt2) (cadr pt1)))
-      (setq is_horz (or (equal ang 0.0 0.001) (equal ang pi 0.001) (equal ang (* pi 2.0) 0.001)))
-
       ;; 제원 문자열 조립 (L연장은 소수점 없이)
       (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (rtos gangudist 2 0) "/D" simdo_val))
 
       (setq tht (atof txt_ht_val))
       (if (<= tht 0.0) (setq tht 1.0))
       (if (and txt_st_val (/= txt_st_val "")) (setvar "TEXTSTYLE" txt_st_val))
+
+      ;; 출발점 확정 후 꺾임점 이동부터 제원 문자열도 함께 미리보기
+      (setvar "osmode" 512) (setq pt1 (getpoint "\n지시선 시작점: "))
+      (setvar "osmode" 0)   (setq pt2 (ej:rubber_leader_point "\n지시선 꺽임점: " pt1 jewon_display tht sub_pipe))
+      (if (not pt2) (progn (setvar "clayer" old_layer) (setvar "osmode" old_osmode) (exit)))
+
+      (setq dx (- (car pt2) (car pt1)) dy (- (cadr pt2) (cadr pt1)))
+      (setq ang (ej:rubber_text_angle "\n텍스트 방향 클릭 (상/하/좌/우) <우측>: " pt1 pt2 dx jewon_display tht sub_pipe))
+      (if (not ang) (progn (setvar "clayer" old_layer) (setvar "osmode" old_osmode) (exit)))
+      (setq is_horz (or (equal ang 0.0 0.001) (equal ang pi 0.001) (equal ang (* pi 2.0) 0.001)))
 
       (setq temp_text_elist (list (cons 1 jewon_display) (cons 40 tht) (cons 7 (getvar "TEXTSTYLE"))))
       (setq text_bounding_box (textbox temp_text_elist))
@@ -739,14 +1034,11 @@
       )
 
       ;; 단면(사각테두리 + 원 + 해치) 위치 및 방향 사용자 지정 후 가장 가까운 꼭지점으로 인출선 연결
-      (setq sec_pt (getpoint "\n단면(사각테두리/원) 기준점을 선택하세요: "))
+      (setq sec_pt (ej:rubber_point "\n단면(사각테두리/원) 기준점을 선택하세요: " pt1 *ej:grid* 0.0 pt1 pt2 ang dx jewon_display tht sub_pipe))
       (if sec_pt
         (progn
-          (setq sec_ang (getangle sec_pt "\n단면 방향 클릭 (상/하/좌/우) <우측>: "))
-          (if (not sec_ang)
-            (setq sec_ang 0.0)
-            (setq sec_ang (rem (* (/ pi 2.0) (fix (+ 0.5 (/ sec_ang (/ pi 2.0))))) (* 2.0 pi)))
-          )
+          (setq sec_ang (ej:rubber_angle "\n단면 방향 클릭 (상/하/좌/우) <우측>: " sec_pt *ej:grid* pt1 pt2 dx jewon_display tht sub_pipe ang))
+          (if (not sec_ang) (setq sec_ang 0.0))
           (setq sec_corners (ej:draw_section sec_pt *ej:grid* sec_ang))
           (setq near_pt (car sec_corners))
           (foreach cp (cdr sec_corners)
