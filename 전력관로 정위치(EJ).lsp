@@ -109,11 +109,11 @@
 )
 
 ;; --- 관종 및 관경별 보정값 테이블 ---
-;; ELP/PE의 150mm는 사용자 요청에 따라 0.20 적용
+;; ELP/PE의 150mm는 사용자 요청에 따라 0.195 적용
 (defun ej:get_corr_val (mat dia / tbl)
   (cond
     ((or (= mat "ELP") (= mat "PE"))
-      (setq tbl '((30 . 0.04) (50 . 0.07) (75 . 0.10) (100 . 0.13) (125 . 0.16) (150 . 0.20) (175 . 0.23) (200 . 0.26)))
+      (setq tbl '((30 . 0.04) (50 . 0.07) (75 . 0.10) (100 . 0.13) (125 . 0.16) (150 . 0.195) (175 . 0.23) (200 . 0.26)))
     )
     ((= mat "SP")
       (setq tbl '((30 . 0.04) (50 . 0.06) (75 . 0.09) (100 . 0.107) (125 . 0.132) (150 . 0.157) (175 . 0.183) (200 . 0.207) (250 . 0.260) (300 . 0.310)))
@@ -956,8 +956,8 @@
       (setq exist_id_qty (if (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist)))
                            (ade_odrecordqty selgan "EJ_DATA") 0))
 
-      ;; 제원 문자열 조립 (L연장은 소수점 없이)
-      (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (rtos gangudist 2 0) "/D" simdo_val))
+      ;; 제원 문자열 조립 (L연장은 소수점 1자리)
+      (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (rtos gangudist 2 1) "/D" simdo_val))
 
       (setq tht (atof txt_ht_val))
       (if (<= tht 0.0) (setq tht 1.0))
