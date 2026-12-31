@@ -108,6 +108,222 @@
   totallen
 )
 
+;; --- 선택한 선형 위에 놓인 텍스트에서 심도 숫자를 찾아 평균 계산 ---
+(defun eq_ch2_digit (ch)
+  (and (>= (ascii ch) 48) (<= (ascii ch) 57))
+)
+
+(defun ej:format_length (length_value precision)
+  (setq length_value
+    (cond
+      ((numberp length_value) length_value)
+      ((and length_value (/= (vl-string-trim " " length_value) ""))
+       (atof length_value))
+      (t 0.0)))
+  (if (= precision 1)
+    (progn
+      (setq length_value (rtos length_value 2 1))
+      (if (null (vl-string-search "." length_value))
+        (strcat length_value ".0")
+        length_value))
+    (rtos length_value 2 0))
+)
+
+(defun ej:format_depth (depth)
+  (cond
+    ((numberp depth)
+     (setq depth (rtos depth 2 1))
+     (if (null (vl-string-search "." depth))
+       (strcat depth ".0")
+       depth))
+    ((= (type depth) 'STR)
+     (setq depth (vl-string-trim " " depth))
+     (if (/= depth "")
+       (progn
+         (if (= (strcase (substr depth 1 1)) "D")
+           (setq depth (substr depth 2))
+         )
+         (setq depth (rtos (atof depth) 2 1))
+         (if (null (vl-string-search "." depth))
+           (strcat depth ".0")
+           depth))
+       ""))
+    (t "")
+  )
+)
+
+(defun ej:extract_depth (str / len i ch dot_count valid val)
+  ;; 사용자가 직접 선택한 경우 D 접두사만 제거한 뒤 일반 실수로 해석한다.
+  (if str
+    (progn
+      (setq str (vl-string-trim " \t\n\r" str)
+            len (strlen str))
+      (if (and (> len 0)
+               (= (strcase (substr str 1 1)) "D"))
+        (setq str (substr str 2)
+              len (strlen str))
+      )
+      (setq dot_count 0 valid (and (> len 0) t) i 1)
+      (while (<= i len)
+        (setq ch (substr str i 1))
+        (cond
+          ((eq_ch2_digit ch))
+          ((= ch ".")
+           (setq dot_count (1+ dot_count))
+           (if (> dot_count 1) (setq valid nil)))
+          (t (setq valid nil))
+        )
+        (setq i (1+ i))
+      )
+      (if valid
+        (progn
+          (setq val (atof str))
+          (if (or (= str "") (= str "."))
+            nil
+            val
+          )
+        )
+        nil
+      )
+    )
+    nil
+  )
+)
+
+(defun ej:text_insert_point (ent / data type)
+  (setq data (entget ent)
+        type (cdr (assoc 0 data)))
+  (cond
+    ((= type "TEXT") (cdr (assoc 10 data)))
+    ((= type "MTEXT") (cdr (assoc 10 data)))
+    (t nil)
+  )
+)
+
+(defun ej:get_text_value (ent / data str type)
+  (setq data (entget ent)
+        type (cdr (assoc 0 data)))
+  (cond
+    ((= type "TEXT") (setq str (cdr (assoc 1 data))))
+    (t (setq str nil))
+  )
+  (if str (ej:extract_depth str) nil)
+)
+
+(defun ej:point_on_polyline (poly_ent pt / obj close_pt dist tol)
+  ;; 소수점 3자리 좌표를 기준으로 선형 위에서만 심도 노드를 인정한다.
+  (setq tol 0.001)
+  (if (vl-catch-all-error-p
+        (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list poly_ent))))
+    nil
+    (if (vl-catch-all-error-p
+          (setq close_pt (vl-catch-all-apply 'vlax-curve-getClosestPointTo (list obj (vlax-3d-point pt)))))
+      nil
+      (progn
+        (setq close_pt (vlax-safearray->list (vlax-variant-value close_pt))
+              dist (distance (list (car pt) (cadr pt) (if (caddr pt) (caddr pt) 0.0))
+                             (list (car close_pt) (cadr close_pt) (if (caddr close_pt) (caddr close_pt) 0.0))))
+        (<= dist tol)
+      )
+    )
+  )
+)
+
+(defun ej:text_on_polyline (poly_ent text_ent / data box candidates pt1 pt2)
+  (setq data (entget text_ent)
+        candidates nil)
+
+  ;; TEXT는 좌측/하단 기준점인 group 10을 사용하고,
+  ;; 정렬점 group 11도 후보에 포함한다.
+  (foreach code '(10 11)
+    (setq pt1 (cdr (assoc code data)))
+    (if pt1 (setq candidates (append candidates (list pt1))))
+  )
+
+  ;; 좌측/하단 기준점 기준의 실제 문자 외곽 범위도 선형 일치 후보로 검사한다.
+  (setq box (textbox data))
+  (if box
+    (foreach pt1 box
+      (if pt1 (setq candidates (append candidates (list pt1))))
+    )
+  )
+
+  (setq pt1 nil)
+  (foreach pt2 candidates
+    (if (ej:point_on_polyline poly_ent pt2)
+      (setq pt1 t)
+    )
+  )
+  pt1
+)
+
+(defun ej:get_polyline_average_depth (poly_ent / ss ent idx text_ent pt val sum cnt type)
+  (setq sum 0.0 cnt 0)
+  (foreach type '("TEXT" "MTEXT")
+    (setq ss (ssget "X" (list (cons 0 type))))
+    (if ss
+      (progn
+        (setq idx 0)
+        (repeat (sslength ss)
+          (setq text_ent (ssname ss idx)
+                pt (ej:text_insert_point text_ent))
+          (if (and pt (ej:text_on_polyline poly_ent text_ent)
+                   (setq val (ej:get_text_value text_ent)))
+            (setq sum (+ sum val) cnt (1+ cnt)))
+          (setq idx (1+ idx))
+        )
+      )
+    )
+  )
+  (if (> cnt 0)
+    (rtos (/ sum (float cnt)) 2 2)
+    nil
+  )
+)
+
+;; --- 화면에서 심도 텍스트를 선택하여 산술평균 계산 ---
+(defun ej:calculate_selected_depth (/ ss ent idx text_ent text_ent_data text_ent_str val sum cnt result selected_values val_text)
+  (setq sum 0.0 cnt 0 selected_values "")
+  (setq ss (ssget))
+  (if ss
+    (progn
+      (setq idx 0)
+      (repeat (sslength ss)
+        (setq ent (ssname ss idx)
+              text_ent ent)
+        (if (and text_ent
+                 (= (cdr (assoc 0 (entget text_ent))) "TEXT")
+                 (setq text_ent_data (entget text_ent))
+                 (setq text_ent_str (cdr (assoc 1 text_ent_data)))
+                 text_ent_str)
+          (progn
+            (if (= (strcase (substr text_ent_str 1 1)) "D")
+              (setq text_ent_str (substr text_ent_str 2))
+            )
+            (setq val (atof text_ent_str))
+            (setq sum (+ sum val) cnt (1+ cnt)
+                  val_text (ej:format_depth val)
+                  selected_values
+                  (strcat selected_values
+                          (if (= selected_values "") "" ", ")
+                          val_text))
+            (princ (strcat "\n선택 심도: " selected_values))
+          )
+        )
+        (setq idx (1+ idx))
+      )
+    )
+  )
+  (cond
+    ((> cnt 0)
+     (setq result (/ sum (float cnt)))
+     (setq result (ej:format_depth result))
+     (princ (strcat "\n평균 심도: " result))
+     result)
+    (t nil)
+  )
+)
+
 ;; --- 관종 및 관경별 보정값 테이블 ---
 ;; ELP/PE의 150mm는 사용자 요청에 따라 0.195 적용
 (defun ej:get_corr_val (mat dia / tbl)
@@ -830,7 +1046,408 @@
   (list p1 p2 p3 p4)
 )
 
+;; --- EJJ: 연장값 표시 형식 일괄 변경 및 인출선 길이 보정 ---
+(defun ej:replace_len_precision (str precision len_value / lpos dpos num_start num_len prefix suffix numstr old_numstr)
+  (setq lpos (vl-string-search "/L" str)
+        dpos (if lpos (vl-string-search "/D" str (+ lpos 2)) nil))
+  (if lpos
+    (progn
+      (setq num_start (+ lpos 3)
+            num_len (if dpos
+                     (max 0 (- dpos lpos 2))
+                     (max 0 (- (strlen str) lpos 2)))
+            old_numstr (substr str num_start num_len)
+            prefix (substr str 1 (+ lpos 2))
+            suffix (if dpos (substr str (+ dpos 1)) "")
+            len_value (cond
+                        ((numberp len_value) len_value)
+                        ((and len_value (= (type len_value) 'STR) (/= len_value ""))
+                         (atof len_value))
+                        (t (atof old_numstr)))
+            numstr (ej:format_length len_value precision))
+      (strcat prefix numstr suffix)
+    )
+    str
+  )
+)
+
+(defun ej:ss_add_entities (ent ss /)
+  (if (and ent (not (ssmemb ent ss))) (ssadd ent ss))
+  ss
+)
+
+(defun ej:collect_text_entities (layer_name / ss_all ss_text ss_mtext ent)
+  (setq ss_all (ssadd))
+  (setq ss_text (ssget "X" (list (cons 8 layer_name) (cons 0 "TEXT"))))
+  (if ss_text
+    (progn
+      (setq ent 0)
+      (repeat (sslength ss_text)
+        (ej:ss_add_entities (ssname ss_text ent) ss_all)
+        (setq ent (1+ ent))
+      )
+    )
+  )
+  (setq ss_mtext (ssget "X" (list (cons 8 layer_name) (cons 0 "MTEXT"))))
+  (if ss_mtext
+    (progn
+      (setq ent 0)
+      (repeat (sslength ss_mtext)
+        (ej:ss_add_entities (ssname ss_mtext ent) ss_all)
+        (setq ent (1+ ent))
+      )
+    )
+  )
+  ss_all
+)
+
+(defun ej:text_width (str ent / data ht style result)
+  (setq data (entget ent)
+        ht (cdr (assoc 40 data)))
+  (if (not ht) (setq ht (getvar "TEXTSIZE")))
+  (setq style (cdr (assoc 7 data)))
+  (if (not style) (setq style (getvar "TEXTSTYLE")))
+  (setq result (textbox (list (cons 1 str) (cons 40 ht) (cons 7 style))))
+  (abs (- (car (cadr result)) (car (car result))))
+)
+
+(defun ej:get_linked_polyline (text_ent / text_handle ss_all ent ent_data xdata appdata item handle)
+  (setq text_handle (cdr (assoc 5 (entget text_ent)))
+        ss_all nil)
+  (foreach type '("POLYLINE" "LWPOLYLINE")
+    (if (not handle)
+      (progn
+        (setq ss_all (ssget "X" (list (cons 0 type))))
+        (if ss_all
+          (progn
+            (setq ent 0)
+            (while (and (< ent (sslength ss_all)) (not handle))
+              (setq ent_data (entget (ssname ss_all ent) '("EJ_LINK"))
+                    xdata (cdr (assoc -3 ent_data)))
+              (if xdata
+                (foreach appdata xdata
+                  (if (= (car appdata) "EJ_LINK")
+                    (foreach item (cdr appdata)
+                      (if (and (= (car item) 1005) (= (cdr item) text_handle))
+                        (setq handle (ssname ss_all ent))
+                      )
+                    )
+                  )
+                )
+              )
+              (setq ent (1+ ent))
+            )
+          )
+        )
+      )
+    )
+  )
+  handle
+)
+
+(defun ej:get_od_len (poly_ent / len_value)
+  (setq len_value nil)
+  (if (and poly_ent ade_odgetfield
+           (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist))))
+    (setq len_value (ade_odgetfield poly_ent "EJ_DATA" "LEN" 0))
+  )
+  (cond
+    ((numberp len_value) len_value)
+    ((and len_value (= (type len_value) 'STR)) (atof len_value))
+    (t nil)
+  )
+)
+
+(defun ej:update_text_entities (text_ent text_layer precision / ss ent data old_text new_text first_ent old_width new_width
+                                                                  poly_ent len_value)
+  (setq ss (ej:collect_text_entities text_layer)
+        ent 0)
+  ;; 선택한 문자열의 실제 폭 변화량을 먼저 계산한다.
+  (setq data (entget text_ent)
+        old_text (cdr (assoc 1 data))
+        poly_ent (ej:get_linked_polyline text_ent)
+        len_value (ej:get_od_len poly_ent))
+  (if (and old_text (vl-string-search "/L" old_text))
+    (progn
+      (setq new_text (ej:replace_len_precision old_text precision len_value)
+            old_width (ej:text_width old_text text_ent)
+            new_width (ej:text_width new_text text_ent))
+    )
+  )
+  (if ss
+    (repeat (sslength ss)
+      (setq first_ent (ssname ss ent)
+            data (entget first_ent)
+            old_text (cdr (assoc 1 data)))
+      (if (and old_text (vl-string-search "/L" old_text))
+        (progn
+          (setq poly_ent (ej:get_linked_polyline first_ent)
+                len_value (ej:get_od_len poly_ent))
+          (setq new_text (ej:replace_len_precision old_text precision len_value)
+                data (subst (cons 1 new_text) (assoc 1 data) data))
+          (if (and (= first_ent text_ent) (not old_width))
+            (setq old_width (ej:text_width old_text first_ent)
+                  new_width (ej:text_width new_text first_ent)))
+          (entmod data)
+          (entupd first_ent)
+          (if (and poly_ent ade_odsetfield)
+            (ade_odsetfield poly_ent "EJ_DATA" "SPEC" 0 new_text)
+          )
+        )
+      )
+      (setq ent (1+ ent))
+    )
+  )
+  (if (and old_width new_width) (- new_width old_width) 0.0)
+)
+
+(defun ej:polyline_vertices (ent / data vert_list next_ent next_data)
+  (setq data (entget ent)
+        vert_list nil)
+  (if (= (cdr (assoc 0 data)) "POLYLINE")
+    (progn
+      (setq next_ent (entnext ent))
+      (while (and next_ent (= (cdr (assoc 0 (entget next_ent))) "VERTEX"))
+        (setq next_data (entget next_ent))
+        (setq vert_list (append vert_list (list (cdr (assoc 10 next_data)))))
+        (setq next_ent (entnext next_ent))
+      )
+    )
+    (foreach pair data
+      (if (= (car pair) 10) (setq vert_list (append vert_list (list (cdr pair)))))
+    )
+  )
+  vert_list
+)
+
+(defun ej:adjust_polyline_last_vertex (ent delta / data verts p1 p2 pt vec len unit new_pt new_pair
+                                                        next_ent next_data last_vertex_ent)
+  (if (and ent (> (abs delta) 1e-6))
+    (progn
+      (setq data (entget ent)
+            verts (ej:polyline_vertices ent))
+      (if (>= (length verts) 2)
+        (progn
+          (setq p1 (nth (- (length verts) 2) verts)
+                p2 (last verts)
+                vec (mapcar '- p2 p1)
+                len (sqrt (+ (* (car vec) (car vec)) (* (cadr vec) (cadr vec))))
+                unit (if (> len 1e-6) (mapcar '(lambda (v) (/ v len)) vec) '(0.0 0.0))
+                new_pt (list (+ (car p2) (* delta (car unit)))
+                             (+ (cadr p2) (* delta (cadr unit)))
+                             (if (>= (length p2) 3) (caddr p2) 0.0)))
+          (if (= (cdr (assoc 0 data)) "POLYLINE")
+            (progn
+              (setq next_ent (entnext ent)
+                    next_data nil
+                    last_vertex_ent nil)
+              (while (and next_ent (= (cdr (assoc 0 (entget next_ent))) "VERTEX"))
+                (setq next_data (entget next_ent))
+                (setq last_vertex_ent next_ent)
+                (setq next_ent (entnext next_ent))
+              )
+              (if last_vertex_ent
+                (progn
+                  (setq next_data (subst (cons 10 new_pt) (assoc 10 next_data) next_data))
+                  (entmod next_data)
+                  (entupd last_vertex_ent)
+                )
+              )
+            )
+            (progn
+              (setq new_pair nil)
+              (foreach pair data
+                (if (= (car pair) 10) (setq new_pair pair))
+              )
+              (if new_pair
+                (progn
+                  (setq data (subst (cons 10 new_pt) new_pair data))
+                  (entmod data)
+                  (entupd ent)
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+(defun ej:adjust_leader_entities (layer_name delta / ss ent type ss_type data p1 p2 vec len unit)
+  (if (and layer_name (> (abs delta) 1e-6))
+    (foreach type '("POLYLINE" "LWPOLYLINE" "LINE")
+      (setq ss_type (ssget "X" (list (cons 8 layer_name) (cons 0 type))))
+      (if ss_type
+        (progn
+          (setq ent 0)
+          (repeat (sslength ss_type)
+            (setq ss (ssname ss_type ent))
+            (if (= type "LINE")
+              (progn
+                (setq data (entget ss)
+                      p1 (cdr (assoc 10 data))
+                      p2 (cdr (assoc 11 data))
+                      vec (mapcar '- p2 p1)
+                      len (sqrt (+ (* (car vec) (car vec)) (* (cadr vec) (cadr vec))))
+                      unit (if (> len 1e-6) (mapcar '(lambda (v) (/ v len)) vec) '(0.0 0.0))
+                      p2 (list (+ (car p2) (* delta (car unit)))
+                               (+ (cadr p2) (* delta (cadr unit)))
+                               (if (>= (length p2) 3) (caddr p2) 0.0)))
+                (setq data (subst (cons 11 p2) (assoc 11 data) data))
+                (entmod data)
+                (entupd ss)
+              )
+              (ej:adjust_polyline_last_vertex ss delta)
+            )
+            (setq ent (1+ ent))
+          )
+        )
+      )
+    )
+  )
+)
+
+(defun ej:adjust_selected_leader (ent delta / data type p1 p2 vec len unit last_ent last_data verts)
+  (if (and ent (> (abs delta) 1e-6))
+    (progn
+      (setq data (entget ent)
+            type (cdr (assoc 0 data)))
+      (cond
+        ((= type "LINE")
+          (setq p1 (cdr (assoc 10 data))
+                p2 (cdr (assoc 11 data))
+                vec (mapcar '- p2 p1)
+                len (sqrt (+ (* (car vec) (car vec)) (* (cadr vec) (cadr vec))))
+                unit (if (> len 1e-6) (mapcar '(lambda (v) (/ v len)) vec) '(0.0 0.0))
+                p2 (list (+ (car p2) (* delta (car unit)))
+                         (+ (cadr p2) (* delta (cadr unit)))
+                         (if (>= (length p2) 3) (caddr p2) 0.0)))
+          (setq data (subst (cons 11 p2) (assoc 11 data) data))
+          (entmod data)
+          (entupd ent)
+        )
+        ((= type "LWPOLYLINE")
+          (setq verts nil)
+          (foreach pair data
+            (if (= (car pair) 10) (setq verts (append verts (list (cdr pair)))))
+          )
+          (if (>= (length verts) 2)
+            (progn
+              (setq p1 (nth (- (length verts) 2) verts)
+                    p2 (last verts)
+                    vec (mapcar '- p2 p1)
+                    len (sqrt (+ (* (car vec) (car vec)) (* (cadr vec) (cadr vec))))
+                    unit (if (> len 1e-6) (mapcar '(lambda (v) (/ v len)) vec) '(0.0 0.0))
+                    p2 (list (+ (car p2) (* delta (car unit)))
+                             (+ (cadr p2) (* delta (cadr unit)))
+                             (if (>= (length p2) 3) (caddr p2) 0.0)))
+              (setq last_data nil)
+              (foreach pair data
+                (if (= (car pair) 10)
+                  (setq last_data pair)
+                )
+              )
+              (if last_data
+                (progn
+                  (setq data (subst (cons 10 p2) last_data data))
+                  (entmod data)
+                  (entupd ent)
+                )
+              )
+            )
+          )
+        )
+        ((= type "POLYLINE")
+          (ej:adjust_polyline_last_vertex ent delta)
+        )
+      )
+    )
+  )
+)
+
+(defun c:EJJ (/ text_sel text_ent text_layer precision delta)
+  (setq text_sel (entsel "\n연장값 문자열을 선택하세요: "))
+  (if (not text_sel)
+    (princ "\n문자열을 선택하지 않았습니다.")
+    (progn
+      (setq text_ent (car text_sel)
+            text_layer (cdr (assoc 8 (entget text_ent))))
+      (if (not (member (cdr (assoc 0 (entget text_ent))) '("TEXT" "MTEXT")))
+        (princ "\nTEXT 또는 MTEXT 문자열을 선택해야 합니다.")
+        (progn
+          (setq precision
+            (getint "\n연장 표시 형식 [0:정수/1:소수점1자리] <1>: ")
+          )
+          (if (null precision) (setq precision 1))
+          (if (not (member precision '(0 1))) (setq precision 1))
+          (setq delta (ej:update_text_entities text_ent text_layer precision))
+          (princ (strcat "\n[EJJ] "
+                         (if (= precision 1) "연장값 소수점 1자리로" "연장값 정수로")
+                         " 일괄 변경 완료."))
+        )
+      )
+    )
+  )
+  (princ)
+)
+
 ;; --- 메인 명령어: EJ ---
+(defun ej:show_ej_dialog (dclpath / dlg_result calc_depth)
+  (setq dlg_result nil)
+  (ej:set_setting "simdo" "")
+  (while (not (member dlg_result '(0 1)))
+    (setq *ej:dcl_id* (load_dialog dclpath))
+    (if (not (new_dialog "ej_dlg" *ej:dcl_id*))
+      (setq dlg_result 0)
+      (progn
+        (set_tile "sulchi" (ej:get_setting "sulchi"))
+        (set_tile "simdo" (ej:get_setting "simdo"))
+        (set_tile "txt_ht" (ej:get_setting "txt_ht"))
+        (set_tile "txt_st" (ej:get_setting "txt_st"))
+
+        (start_list "mat_list")
+        (mapcar 'add_list '("ELP" "PE" "SP" "HP" "PVC"))
+        (end_list)
+        (set_tile "mat_list" (ej:get_setting "mat_idx"))
+        (ej:update_grid_ui)
+
+        (foreach rr '(0 1 2)
+          (foreach cc '(0 1 2 3 4 5 6 7 8 9)
+            (action_tile (strcat "g_" (itoa rr) "_" (itoa cc))
+                         (strcat "(ej:edit_cell " (itoa rr) " " (itoa cc) ")"))
+          )
+        )
+        (action_tile "mat_list" "(ej:update_grid_ui)")
+        (action_tile "btn_clear" "(setq *ej:grid* (ej:make_empty_grid))(ej:update_grid_ui)")
+        (action_tile "calc_depth"
+          "(ej:set_setting \"sulchi\" (get_tile \"sulchi\"))(ej:set_setting \"mat_idx\" (get_tile \"mat_list\"))(ej:set_setting \"simdo\" (get_tile \"simdo\"))(ej:set_setting \"txt_ht\" (get_tile \"txt_ht\"))(ej:set_setting \"txt_st\" (get_tile \"txt_st\"))(done_dialog 2)")
+        (action_tile "accept"
+          "(setq sulchi_val (get_tile \"sulchi\") mat_idx (get_tile \"mat_list\") simdo_val (get_tile \"simdo\") txt_ht_val (get_tile \"txt_ht\") txt_st_val (get_tile \"txt_st\"))(done_dialog 1)")
+
+        (setq dlg_result (start_dialog))
+        (unload_dialog *ej:dcl_id*)
+
+        (if (= dlg_result 2)
+          (progn
+            (setq calc_depth (ej:calculate_selected_depth))
+            (if calc_depth
+              (progn
+                (ej:set_setting "simdo" calc_depth)
+                (princ (strcat "\n[EJ] 평균 심도 계산값: " calc_depth))
+              )
+              (princ "\n[EJ] 선택된 텍스트 중 유효한 심도값이 없습니다.")
+            )
+            ;; 계산 후에는 원래 심도 입력란을 포함한 DCL을 즉시 다시 연다.
+            (setq dlg_result nil)
+          )
+        )
+      )
+    )
+  )
+  dlg_result
+)
+
 (defun c:ej (/ old_layer old_osmode dclpath f dlg_result r c
                sulchi_val mat_idx mat_txt simdo_val txt_ht_val txt_st_val
                layout_res tot_w tot_h main_pipe sub_pipe non_empty_rows corr_str
@@ -872,9 +1489,10 @@
 
   (write-line "ej_dlg : dialog { label = \"전기관로 제원 입력 및 단면 작도 (EJ)\";" f)
   (write-line " : row {" f)
-  (write-line "  : edit_box { label = \"매설년도\"; key = \"sulchi\"; edit_width = 10; }" f)
-  (write-line "  : popup_list { label = \"관종\"; key = \"mat_list\"; width = 10; }" f)
-  (write-line "  : edit_box { label = \"심도(m)\"; key = \"simdo\"; edit_width = 8; }" f)
+  (write-line "  : edit_box { label = \"매설년도\"; key = \"sulchi\"; edit_width = 8; fixed_width = true; }" f)
+  (write-line "  : popup_list { label = \"관종\"; key = \"mat_list\"; width = 8; fixed_width = true; }" f)
+  (write-line "  : edit_box { label = \"심도(m)\"; key = \"simdo\"; edit_width = 7; fixed_width = true; }" f)
+  (write-line "  : button { label = \"심도계산\"; key = \"calc_depth\"; width = 9; fixed_width = true; }" f)
   (write-line " }" f)
   (write-line " : boxed_column { label = \"관로 배열 (3단 x 10열 : 칸을 클릭하여 관경 및 공수 입력, * = 해치)\";" f)
   (foreach r '(2 1 0)
@@ -895,38 +1513,11 @@
   (write-line "}" f)
   (close f)
 
-  (setq *ej:dcl_id* (load_dialog dclpath))
-  (if (not (new_dialog "ej_dlg" *ej:dcl_id*)) (progn (setvar "osmode" old_osmode) (exit)))
-
-  ;; 초기화
-  (set_tile "sulchi" (ej:get_setting "sulchi"))
-  (set_tile "simdo"  (ej:get_setting "simdo"))
-  (set_tile "txt_ht" (ej:get_setting "txt_ht"))
-  (set_tile "txt_st" (ej:get_setting "txt_st"))
-
-  (start_list "mat_list") (mapcar 'add_list '("ELP" "PE" "SP" "HP" "PVC")) (end_list)
-  (set_tile "mat_list" (ej:get_setting "mat_idx"))
-
-  (ej:update_grid_ui)
-
-  ;; 액션 연결
-  (foreach r '(0 1 2)
-    (foreach c '(0 1 2 3 4 5 6 7 8 9)
-      (action_tile (strcat "g_" (itoa r) "_" (itoa c)) (strcat "(ej:edit_cell " (itoa r) " " (itoa c) ")"))
-    )
-  )
-  (action_tile "mat_list" "(ej:update_grid_ui)")
-  (action_tile "btn_clear" "(setq *ej:grid* (ej:make_empty_grid))(ej:update_grid_ui)")
-
-  (action_tile "accept"
-    "(setq sulchi_val (get_tile \"sulchi\") mat_idx (get_tile \"mat_list\") simdo_val (get_tile \"simdo\") txt_ht_val (get_tile \"txt_ht\") txt_st_val (get_tile \"txt_st\"))(done_dialog 1)"
-  )
-
-  (setq dlg_result (start_dialog))
-  (unload_dialog *ej:dcl_id*)
+  (setq dlg_result (ej:show_ej_dialog dclpath))
 
   (if (= dlg_result 1)
     (progn
+      (setq simdo_val (ej:format_depth simdo_val))
       (ej:set_setting "sulchi" sulchi_val)
       (ej:set_setting "mat_idx" mat_idx)
       (ej:set_setting "simdo" simdo_val)
@@ -952,12 +1543,13 @@
       (if (not targetent) (progn (setvar "clayer" old_layer) (setvar "osmode" old_osmode) (exit)))
       (setq selgan (car targetent) gangudist (ej:pl_dist selgan))
 
+
       ;; 기존 OD 레코드 확인
       (setq exist_id_qty (if (member (strcase "EJ_DATA") (mapcar 'strcase (ade_odtablelist)))
                            (ade_odrecordqty selgan "EJ_DATA") 0))
 
-      ;; 제원 문자열 조립 (L연장은 소수점 1자리)
-      (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (rtos gangudist 2 1) "/D" simdo_val))
+      ;; 제원 문자열 조립 (심사용 기본값: L연장은 소수점 1자리)
+      (setq jewon_display (strcat sulchi_val "/" mat_txt "/" main_pipe "/" corr_str "/L" (ej:format_length gangudist 1) "/D" simdo_val))
 
       (setq tht (atof txt_ht_val))
       (if (<= tht 0.0) (setq tht 1.0))
@@ -1073,5 +1665,5 @@
   (princ)
 )
 
-(princ "\nEJ_KR (전기관로 제원 입력 및 단면 작도) 로드됨. 실행하려면 EJ를 입력하세요.")
+(princ "\nEJ_KR (전기관로 제원 입력 및 단면 작도) 로드됨. 실행: EJ=입력, EJJ=연장값 표시 형식 일괄 변경")
 (princ)
